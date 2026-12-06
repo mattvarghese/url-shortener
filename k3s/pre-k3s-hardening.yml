@@ -1,7 +1,6 @@
 ---
 - name: Pre-K3s hardening for Pi 3B nodes
   hosts: pis
-  serial: 1
   become: true
   tasks:
     - name: Ensure memory cgroups are enabled
@@ -75,7 +74,8 @@
         state: present
         reload: true
 
-    - name: Reboot nodes to apply boot config changes
+    - name: Reboot nodes to apply boot config changes (staggered 1 min apart)
       ansible.builtin.reboot:
-        reboot_timeout: 300
+        pre_reboot_delay: "{{ ansible_play_hosts.index(inventory_hostname) * 60 }}"
+        reboot_timeout: 600
       when: cg.changed or gpu_cfg.changed

@@ -19,8 +19,7 @@ Inventory groups come from `../hosts.ini`:
 ### Play header
 ```yaml
 - name: Pre-K3s hardening for Pi 3B nodes
-  hosts: pis          # runs on all 10 nodes
-  serial: 1           # one node at a time (avoids simultaneous reboot/DHCP bursts)
+  hosts: pis          # runs on all 10 nodes in parallel
   become: true        # use sudo
 ```
 
@@ -142,15 +141,17 @@ Inventory groups come from `../hosts.ini`:
 - **Defense in depth:** When no swap is active, `vm.swappiness` has no swap device to write to—it acts as a safety net in case swap or `zram` is ever re-enabled later (for example, by a package, image, or manual troubleshooting).
 - **Why `1` instead of `0`:** `vm.swappiness` controls how aggressively the kernel prefers swapping anonymous memory vs. dropping filesystem page cache (range `0–200`, Ubuntu default `60`). Setting it to `1` tells the kernel to avoid swapping as much as possible and reclaim file cache first, while still allowing emergency swapping if swap is ever present—avoiding subtle OOM/reclaim quirks that `0` can trigger on some Linux kernel versions.
 
-### Task 7 — Reboot if boot config changed
+### Task 7 — Reboot if boot config changed (staggered 1 min apart)
 ```yaml
-- name: Reboot nodes to apply boot config changes
+- name: Reboot nodes to apply boot config changes (staggered 1 min apart)
   ansible.builtin.reboot:
-    reboot_timeout: 300
+    pre_reboot_delay: "{{ ansible_play_hosts.index(inventory_hostname) * 60 }}"
+    reboot_timeout: 600
   when: cg.changed or gpu_cfg.changed
 ```
-- `reboot` module reboots the node and waits for SSH to come back (up to 5 minutes), one Pi at a time (`serial: 1`).
-- `when: cg.changed or gpu_cfg.changed` → only reboots nodes where `cmdline.txt` or `config.txt` (`gpu_mem=16`) was actually modified.
+- Runs in parallel across all nodes needing a reboot, staggering each Pi's shutdown by **1 minute** (`+0m`, `+1m`, …, `+9m`) so your Opal router only ever sees one DHCP request per minute while total wall-clock time drops to ~14 minutes.
+- `reboot_timeout: 600` waits up to 10 minutes after each node reboots for SSH to come back.
+- `when: cg.changed or gpu_cfg.changed` → skips rebooting nodes already configured.
 
 ---
 
@@ -158,7 +159,7 @@ Inventory groups come from `../hosts.ini`:
 
 This playbook is structured as **three sequential plays**:
 1. **Play 1 (Master)** — installs the K3s control plane on `pi-10.lan` and reads its cluster join token into memory.
-2. **Play 2 (Workers)** — installs K3s agents on the other 9 nodes one at a time (`serial: 1`), joining them to the master using that token.
+2. **Play 2 (Workers)** — installs K3s agents on the other 9 nodes in parallel batches of 3 (`serial: 3`), joining them to the master using that token.
 3. **Play 3 (Kubeconfig)** — copies the admin `kubeconfig` to your workstation and rewrites its server address so `kubectl` can talk to the cluster remotely.
 
 ### Play 1 — Master install
@@ -258,13 +259,13 @@ This playbook is structured as **three sequential plays**:
 ```yaml
 - name: Install K3s agents on workers
   hosts: k3s_workers
-  serial: 1
+  serial: 3
   become: true
   vars:
     k3s_master_host: "{{ hostvars[groups['k3s_master'][0]]['inventory_hostname'] }}"
     k3s_token: "{{ hostvars[groups['k3s_master'][0]]['k3s_token'] }}"
 ```
-- `serial: 1` installs and joins one worker at a time, keeping download bandwidth and control-plane registration load gentle on the Opal router and 1 GB `pi-10.lan` master.
+- `serial: 3` installs and joins workers in parallel batches of 3 (3 quick waves total)—fast while keeping concurrent download bandwidth and SQLite registration writes gentle on the Opal router and 1 GB `pi-10.lan` master.
 - `hostvars[groups['k3s_master'][0]]` reads variables from the first (and only) host in `[k3s_master]`, pulling both its hostname (`pi-10.lan`) and the `k3s_token` fact captured in Play 1.
 
 **Why:** This dynamically wires the workers to whichever node is listed under `[k3s_master]` in `../hosts.ini`—no hardcoded master hostname or manually copy-pasted tokens.
@@ -399,13 +400,13 @@ ansible pis -i hosts.ini -m ping
 ```bash
 ansible-playbook -i hosts.ini k3s/pre-k3s-hardening.yml
 ```
-Any nodes whose boot config (`cmdline.txt` or `config.txt` for `gpu_mem=16`) was updated will automatically reboot **one at a time** (`serial: 1`), and Ansible will wait (up to 5 minutes per node) for SSH to come back before moving to the next Pi. Re-running this playbook later is safe and skips rebooting nodes already configured.
+All 10 nodes run in parallel; any nodes whose boot config (`cmdline.txt` or `config.txt` for `gpu_mem=16`) changed will stagger their reboots **1 minute apart** (`pre_reboot_delay`) to avoid DHCP bursts on the router, with a 10-minute wait per node. Re-running this playbook later is safe and skips rebooting nodes already configured.
 
 ### 3. Install K3s across the cluster
 ```bash
 ansible-playbook -i hosts.ini k3s/install-k3s.yml
 ```
-This installs the K3s server on `pi-10.lan`, joins `pi-01.lan`–`pi-09.lan` as worker agents one at a time (`serial: 1`), and fetches the rewritten admin kubeconfig to `k3s/k3s.yaml`.
+This installs the K3s server on `pi-10.lan`, joins `pi-01.lan`–`pi-09.lan` as worker agents in parallel batches of 3 (`serial: 3`), and fetches the rewritten admin kubeconfig to `k3s/k3s.yaml`.
 
 ### 4. Deploy Traefik + `metrics-server` on the infra node (`pi-09.lan`)
 ```bash

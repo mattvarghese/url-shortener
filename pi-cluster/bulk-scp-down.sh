@@ -2,47 +2,46 @@
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
-    echo "Usage: $0 [scp options...] <remote_path> <local_target_prefix>"
-    echo "  Pull wildcard: $0 -r '/var/log/app/*' ./collected/logs"
-    echo "  Pull file:     $0 /etc/os-release ./collected/os-release"
+    echo "Usage: $0 [scp options...] <remote_path> <local_target_prefix>" >&2
+    echo "  Pull wildcard: $0 -r '/var/log/app/*' ./collected/logs" >&2
+    echo "  Pull file:     $0 /etc/os-release ./collected/os-release" >&2
     exit 1
 fi
 
-# Ensure hosts.ini exists in the parent folder to dynamically grab our hostnames
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INVENTORY="${SCRIPT_DIR}/../hosts.ini"
+# shellcheck source=_inventory.sh
+source "${SCRIPT_DIR}/_inventory.sh"
 
-if [ ! -f "$INVENTORY" ]; then
-    echo "Error: hosts.ini not found at ${INVENTORY}"
-    exit 1
-fi
-
-# Extract hostnames dynamically from the [pis] block in hosts.ini
-# This filters out inventory comments, empty lines, and section headers
-NODES=$(awk '/^\[pis\]/{flag=1;next}/^\[/{flag=0}flag && NF && !/^#/{print $1}' "$INVENTORY")
-
-if [ -z "$NODES" ]; then
-    echo "Error: No nodes found under the [pis] section in hosts.ini"
-    exit 1
-fi
+load_inventory
+warn_if_no_ssh_agent
 
 DEST="${!#}"
 DEST="${DEST%/}"
+if [ -z "$DEST" ]; then
+    echo "Error: local_target_prefix cannot be '/' or empty." >&2
+    exit 1
+fi
+
 OPTS=("${@:1:$#-2}")
 REMOTE_SRC="${@:$#-1:1}"
 failures=0
 
-for NODE in $NODES; do
-    node_dir="${DEST}-${NODE}"
+for i in "${!NODE_NAMES[@]}"; do
+    node_name="${NODE_NAMES[$i]}"
+    node_host="${NODE_HOSTS[$i]}"
+    node_user="${NODE_USERS[$i]}"
+    node_dir="${DEST}-${node_name}"
 
     mkdir -p "$node_dir"
-    echo "=== ${NODE} -> ${node_dir} ==="
+    echo "=== ${node_name} (${node_user}@${node_host}) -> ${node_dir} ==="
 
     # Quote the remote path so remote globs like /path/dir/* expand on the Pi, not locally
-    if scp "${OPTS[@]}" "ubuntu@${NODE}:${REMOTE_SRC}" "${node_dir}/"; then
-        echo "[OK] ${NODE} -> ${node_dir}/"
+    if scp ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} \
+        ${OPTS[@]+"${OPTS[@]}"} \
+        "${node_user}@${node_host}:${REMOTE_SRC}" "${node_dir}/"; then
+        echo "[OK] ${node_name} -> ${node_dir}/"
     else
-        echo "[ERR] ${NODE} -> ${node_dir}/"
+        echo "[ERR] ${node_name} -> ${node_dir}/" >&2
         failures=$((failures + 1))
     fi
 done
@@ -50,3 +49,6 @@ done
 echo "----------------------------------------"
 echo "Download finished with ${failures} failure(s)."
 
+if [ "$failures" -gt 0 ]; then
+    exit 1
+fi

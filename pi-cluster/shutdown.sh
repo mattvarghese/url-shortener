@@ -1,35 +1,46 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# Ensure hosts.ini exists in the parent folder
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INVENTORY="${SCRIPT_DIR}/../hosts.ini"
-
-if [ ! -f "$INVENTORY" ]; then
-    echo "Error: hosts.ini not found at ${INVENTORY}"
-    exit 1
+if [ "${1:-}" = "--help" ]; then
+    echo "Usage: $0 [shutdown args...]"
+    echo "Defaults to '-h now' (immediate halt) when no arguments are given."
+    echo "Examples:"
+    echo "  $0            # halt all nodes immediately (-h now)"
+    echo "  $0 -r now     # reboot all nodes immediately"
+    echo "  $0 -r +1      # reboot all nodes in 1 minute"
+    echo "  $0 -c         # cancel a pending shutdown/reboot"
+    exit 0
 fi
 
-# Determine arguments to pass. Default to immediate halt if none are given.
-# if [ $# -eq 0 ]; then
-#     SHUTDOWN_ARGS="-h now"
-# else
-#     SHUTDOWN_ARGS="$@"
-# fi
-SHUTDOWN_ARGS="$@"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_inventory.sh
+source "${SCRIPT_DIR}/_inventory.sh"
+
+load_inventory
+export_ansible_config
+warn_if_no_ssh_agent
+
+# Default to immediate halt if no arguments are given
+if [ "$#" -eq 0 ]; then
+    SHUTDOWN_ARGS="-h now"
+else
+    SHUTDOWN_ARGS="$*"
+fi
 
 # Safety Confirmation Prompt
 echo "========================================================================"
 echo " WARNING: You are about to broadcast a global shutdown command!"
-echo " Target Command: sudo shutdown $SHUTDOWN_ARGS"
+echo " Target Nodes: ${#NODE_NAMES[@]} node(s) from ${INVENTORY}"
+echo " Target Command: sudo shutdown ${SHUTDOWN_ARGS}"
 echo "========================================================================"
-read -p "Are you absolutely sure you want to proceed? (y/N): " CONFIRM
+read -r -p "Are you absolutely sure you want to proceed? (y/N): " CONFIRM
 
 if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
     echo "Operation aborted by user."
     exit 0
 fi
 
-echo "Broadcasting 'shutdown $SHUTDOWN_ARGS' to all cluster nodes..."
+echo "Broadcasting 'shutdown ${SHUTDOWN_ARGS}' to all cluster nodes..."
 
 # Execute via Ansible with sudo elevation (--become)
-ansible pis -i "$INVENTORY" -m shell -a "shutdown $SHUTDOWN_ARGS" --become
+ansible pis -i "$INVENTORY" -m shell -a "shutdown ${SHUTDOWN_ARGS}" --become

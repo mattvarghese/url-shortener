@@ -1,34 +1,50 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# ./broadcast.sh sudo myupdate.sh
+# Runs /usr/local/bin/myupdate.sh serially over SSH with live streaming output.
+# For parallel execution with per-node logs, use ./update-parallel.sh instead.
 
-# Above option will work, but won't stream output realtime
-# So instead we do the below.
-# This loses parallelism, but gives us streaming output.
-
-# Ensure hosts.ini exists in the parent folder to dynamically grab our hostnames
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INVENTORY="${SCRIPT_DIR}/../hosts.ini"
+# shellcheck source=_inventory.sh
+source "${SCRIPT_DIR}/_inventory.sh"
 
-if [ ! -f "$INVENTORY" ]; then
-    echo "Error: hosts.ini not found at ${INVENTORY}"
-    exit 1
+load_inventory
+warn_if_no_ssh_agent
+
+REMOTE_SCRIPT="/usr/local/bin/myupdate.sh"
+TTY_OPTS=()
+if [ -t 0 ]; then
+    TTY_OPTS=(-t)
 fi
 
-# Extract hostnames dynamically from the [pis] block in hosts.ini
-# This filters out inventory comments, empty lines, and section headers
-NODES=$(awk '/^\[pis\]/{flag=1;next}/^\[/{flag=0}flag && NF && !/^#/{print $1}' "$INVENTORY")
+failures=0
+for i in "${!NODE_NAMES[@]}"; do
+    node_name="${NODE_NAMES[$i]}"
+    node_host="${NODE_HOSTS[$i]}"
+    node_user="${NODE_USERS[$i]}"
 
-if [ -z "$NODES" ]; then
-    echo "Error: No nodes found under the [pis] section in hosts.ini"
-    exit 1
-fi
-
-for NODE in $NODES; do
     echo "========================================================================"
-    echo " >>> MAINTENANCE CYCLE: $NODE <<<"
+    echo " >>> MAINTENANCE CYCLE: ${node_name} (${node_user}@${node_host}) <<<"
     echo "========================================================================"
 
-    ssh -t "ubuntu@${NODE}" "sudo myupdate.sh"
+    rc=0
+    ssh ${TTY_OPTS[@]+"${TTY_OPTS[@]}"} \
+        ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} \
+        "${node_user}@${node_host}" \
+        "sudo env DEBIAN_FRONTEND=noninteractive ${REMOTE_SCRIPT}" || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        echo "[DONE] ${node_name} succeeded"
+    else
+        echo "[FAIL] ${node_name} exited with status ${rc}" >&2
+        failures=$((failures + 1))
+    fi
     echo ""
 done
+
+echo "------------------------------------------------------------------------"
+echo "Serial update finished. Failures: ${failures}/${#NODE_NAMES[@]}"
+
+if [ "$failures" -gt 0 ]; then
+    exit 1
+fi

@@ -1,57 +1,55 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# Ensure hosts.ini exists in the parent folder to dynamically grab our hostnames
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INVENTORY="${SCRIPT_DIR}/../hosts.ini"
+# shellcheck source=_inventory.sh
+source "${SCRIPT_DIR}/_inventory.sh"
 
-if [ ! -f "$INVENTORY" ]; then
-    echo "Error: hosts.ini not found at ${INVENTORY}"
-    exit 1
-fi
+load_inventory
+warn_if_no_ssh_agent
 
-# Extract hostnames dynamically from the [pis] block in hosts.ini
-# This filters out inventory comments, empty lines, and section headers
-NODES=$(awk '/^\[pis\]/{flag=1;next}/^\[/{flag=0}flag && NF && !/^#/{print $1}' "$INVENTORY")
-
-if [ -z "$NODES" ]; then
-    echo "Error: No nodes found under the [pis] section in hosts.ini"
-    exit 1
-fi
-
-LOG_DIR="/tmp/pi-update-$(date +%Y%m%d-%H%M%S)"
+LOG_DIR="$(mktemp -d /tmp/pi-update-XXXXXXXX)"
 REMOTE_SCRIPT="/usr/local/bin/myupdate.sh"
 
-mkdir -p "$LOG_DIR"
-echo "Starting parallel updates across nodes from ${INVENTORY}. Logs: ${LOG_DIR}"
+echo "Starting parallel updates across ${#NODE_NAMES[@]} node(s) from ${INVENTORY}. Logs: ${LOG_DIR}"
 echo "------------------------------------------------------------------------"
 
 pids=()
-nodes_arr=()
 
-for NODE in $NODES; do
-    nodes_arr+=("$NODE")
-    log_file="${LOG_DIR}/${NODE}.log"
+for i in "${!NODE_NAMES[@]}"; do
+    node_name="${NODE_NAMES[$i]}"
+    node_host="${NODE_HOSTS[$i]}"
+    node_user="${NODE_USERS[$i]}"
+    log_file="${LOG_DIR}/${node_name}.log"
 
     (
-        # -n keeps ssh from reading stdin; DEBIAN_FRONTEND=noninteractive avoids interactive prompts
-        ssh -n "ubuntu@${NODE}" "sudo DEBIAN_FRONTEND=noninteractive ${REMOTE_SCRIPT}" \
-            2>&1 | sed -u "s/^/[${NODE}] /" | tee "$log_file"
+        set +e
+        # -n + BatchMode=yes prevent background ssh from contending over /dev/tty
+        ssh -n -o BatchMode=yes -o ConnectTimeout=15 \
+            ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} \
+            "${node_user}@${node_host}" \
+            "sudo env DEBIAN_FRONTEND=noninteractive ${REMOTE_SCRIPT}" \
+            2>&1 | sed -u "s/^/[${node_name}] /" | tee "$log_file"
         exit "${PIPESTATUS[0]}"
     ) &
     pids+=($!)
 done
 
 failures=0
-for idx in "${!pids[@]}"; do
-    pid="${pids[$idx]}"
-    node="${nodes_arr[$idx]}"
+for i in "${!pids[@]}"; do
+    pid="${pids[$i]}"
+    node_name="${NODE_NAMES[$i]}"
     if wait "$pid"; then
-        echo "[DONE] ${node} succeeded (log: ${LOG_DIR}/${node}.log)"
+        echo "[DONE] ${node_name} succeeded (log: ${LOG_DIR}/${node_name}.log)"
     else
-        echo "[FAIL] ${node} exited with an error (log: ${LOG_DIR}/${node}.log)"
+        echo "[FAIL] ${node_name} exited with an error (log: ${LOG_DIR}/${node_name}.log)" >&2
         failures=$((failures + 1))
     fi
 done
 
 echo "------------------------------------------------------------------------"
-echo "Parallel update finished. Failures: ${failures}/${#nodes_arr[@]}"
+echo "Parallel update finished. Failures: ${failures}/${#NODE_NAMES[@]}"
+
+if [ "$failures" -gt 0 ]; then
+    exit 1
+fi

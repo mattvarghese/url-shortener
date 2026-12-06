@@ -1,66 +1,64 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# Examples
-#
-# To find temperatures
-#    Do once: ./serialcast.sh sudo apt install -y lm-sensors
-# Then: ./serialcast.sh sensors
-#
-# To check for thermal throttling
-# $ ./serialcast.sh sudo vcgencmd get_throttled
-#
-# To check space usage
-# $ ./serialcast.sh df -h
-#
+# Examples:
+#   ./serialcast.sh sensors
+#   ./serialcast.sh sudo vcgencmd get_throttled
+#   ./serialcast.sh df -h
+#   ./serialcast.sh sudo /usr/local/bin/myupdate.sh
 
+if [ "$#" -eq 0 ]; then
+    echo "Error: No command specified." >&2
+    echo "Usage: $0 <command>" >&2
+    echo "Example: $0 free -h" >&2
+    echo "Example: $0 sudo /usr/local/bin/myupdate.sh" >&2
+    exit 1
+fi
 
-# Ensure hosts.ini exists in the parent folder to dynamically grab our hostnames
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INVENTORY="${SCRIPT_DIR}/../hosts.ini"
+# shellcheck source=_inventory.sh
+source "${SCRIPT_DIR}/_inventory.sh"
 
-if [ ! -f "$INVENTORY" ]; then
-    echo "Error: hosts.ini not found at ${INVENTORY}"
-    exit 1
+load_inventory
+warn_if_no_ssh_agent
+
+REMOTE_COMMAND="$*"
+TTY_OPTS=()
+if [ -t 0 ]; then
+    TTY_OPTS=(-t)
 fi
 
-# Grab all arguments passed to the script
-REMOTE_COMMAND="$@"
+failures=0
+for i in "${!NODE_NAMES[@]}"; do
+    node_name="${NODE_NAMES[$i]}"
+    node_host="${NODE_HOSTS[$i]}"
+    node_user="${NODE_USERS[$i]}"
 
-# Error handling if no command was passed
-if [ -z "$REMOTE_COMMAND" ]; then
-    echo "Error: No command specified."
-    echo "Usage: $0 <command>"
-    echo "Example: $0 sudo myupdate"
-    exit 1
-fi
-
-# Extract hostnames dynamically from the [pis] block in hosts.ini
-# This filters out inventory comments, empty lines, and section headers
-NODES=$(awk '/^\[pis\]/{flag=1;next}/^\[/{flag=0}flag && NF && !/^#/{print $1}' "$INVENTORY")
-
-if [ -z "$NODES" ]; then
-    echo "Error: No nodes found under the [pis] section in hosts.ini"
-    exit 1
-fi
-
-# Iterate through each node sequentially with fully streamed, interactive TTY allocation
-for NODE in $NODES; do
     echo "========================================================================"
     date
-    echo " >>> EXECUTING ON: $NODE <<<"
-    echo " Command: $REMOTE_COMMAND"
+    echo " >>> EXECUTING ON: ${node_name} (${node_user}@${node_host}) <<<"
+    echo " Command: ${REMOTE_COMMAND}"
     echo "========================================================================"
     echo ""
-    
-    # -t forces TTY allocation for interactive output/color
-    # ubuntu@ establishes the default connection user
-    ssh -t "ubuntu@${NODE}" "$REMOTE_COMMAND"
-    
+
+    rc=0
+    ssh ${TTY_OPTS[@]+"${TTY_OPTS[@]}"} \
+        ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} \
+        "${node_user}@${node_host}" "$REMOTE_COMMAND" || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        echo "[ERR] ${node_name} exited with status ${rc}" >&2
+        failures=$((failures + 1))
+    fi
     echo ""
 done
 
 echo "========================================================================"
 date
-echo "Serial broadcast complete across all accessible nodes!"
+echo "Serial broadcast complete. Failures: ${failures}/${#NODE_NAMES[@]}"
 echo "========================================================================"
 echo ""
+
+if [ "$failures" -gt 0 ]; then
+    exit 1
+fi

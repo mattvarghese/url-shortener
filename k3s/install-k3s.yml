@@ -2,6 +2,10 @@
 - name: Install K3s server on master
   hosts: k3s_master
   become: true
+  vars:
+    k3s_channel: "stable"
+    k3s_version: ""
+    k3s_master_addr: "{{ ansible_host | default(inventory_hostname) }}"
   tasks:
     - name: Install systemd-zram-generator for compressed in-RAM swap (zero uSD writes)
       ansible.builtin.apt:
@@ -21,10 +25,20 @@
           swap-priority = 100
       register: zram_cfg
 
+    - name: Tune kernel sysctls for zram compressed swap on control plane
+      ansible.posix.sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        reload: true
+      loop:
+        - { name: "vm.swappiness", value: "100" }
+        - { name: "vm.page-cluster", value: "0" }
+
     - name: Reload systemd and activate zram0 swap on control plane
       ansible.builtin.systemd:
         name: dev-zram0.swap
-        state: started
+        state: "{{ 'restarted' if zram_cfg.changed else 'started' }}"
         daemon_reload: true
 
     - name: Ensure /etc/rancher/k3s directory exists
@@ -39,6 +53,12 @@
         mode: "0644"
         content: |
           disable-agent: true
+          egress-selector-mode: pod
+          disable-helm-controller: true
+          tls-san:
+          {% for san in ([k3s_master_addr, inventory_hostname] | unique) %}
+            - "{{ san }}"
+          {% endfor %}
           disable:
             - traefik
             - servicelb
@@ -47,11 +67,12 @@
 
     - name: Install K3s server
       ansible.builtin.shell: |
-        set -e
+        set -euo pipefail
         curl -sfL https://get.k3s.io | sh -
       args:
         executable: /bin/bash
-        creates: /usr/local/bin/k3s
+        creates: /etc/systemd/system/k3s.service
+      environment: "{{ {'INSTALL_K3S_VERSION': k3s_version} if (k3s_version | length > 0) else {'INSTALL_K3S_CHANNEL': k3s_channel} }}"
       register: k3s_server_install
 
     - name: Restart K3s server if config changed on existing install
@@ -60,7 +81,6 @@
         state: restarted
         enabled: true
       when: master_cfg.changed and not k3s_server_install.changed
-      register: k3s_server_restarted
 
     - name: Ensure K3s server service is enabled and running
       ansible.builtin.systemd:
@@ -73,28 +93,44 @@
         path: /var/lib/rancher/k3s/server/node-token
         timeout: 120
 
-    - name: Let K3s server settle after first boot or restart
-      ansible.builtin.pause:
-        seconds: 30
-      when: k3s_server_install.changed or k3s_server_restarted.changed
+    - name: Wait for K3s API server to report ready
+      ansible.builtin.command: k3s kubectl get --raw=/readyz
+      register: api_ready
+      retries: 24
+      delay: 5
+      until: api_ready.rc == 0 and (api_ready.stdout | trim) == 'ok'
+      changed_when: false
+
+    - name: Detect installed K3s version on master
+      ansible.builtin.command: k3s --version
+      register: k3s_ver_cmd
+      changed_when: false
+
+    - name: Record master K3s version and endpoint facts
+      ansible.builtin.set_fact:
+        k3s_installed_version: "{{ k3s_ver_cmd.stdout_lines[0].split()[2] }}"
+        k3s_master_endpoint: "{{ k3s_master_addr }}"
 
     - name: Read node token
       ansible.builtin.slurp:
         src: /var/lib/rancher/k3s/server/node-token
       register: node_token_raw
+      no_log: true
 
     - name: Expose token as fact
       ansible.builtin.set_fact:
         k3s_token: "{{ node_token_raw.content | b64decode | trim }}"
-        k3s_url: "https://{{ inventory_hostname }}:6443"
+      no_log: true
 
 - name: Install K3s agents on workers
   hosts: k3s_workers
   serial: 3
   become: true
   vars:
-    k3s_master_host: "{{ hostvars[groups['k3s_master'][0]]['inventory_hostname'] }}"
+    k3s_master_addr: "{{ hostvars[groups['k3s_master'][0]]['k3s_master_endpoint'] }}"
+    k3s_installed_version: "{{ hostvars[groups['k3s_master'][0]]['k3s_installed_version'] }}"
     k3s_token: "{{ hostvars[groups['k3s_master'][0]]['k3s_token'] }}"
+    is_infra_node: "{{ inventory_hostname in groups.get('k3s_infra', []) }}"
   tasks:
     - name: Ensure /etc/rancher/k3s directory exists
       ansible.builtin.file:
@@ -108,17 +144,37 @@
         mode: "0644"
         content: |
           kubelet-arg:
-            - "system-reserved=memory=150Mi"
-            - "kube-reserved=memory=150Mi"
-            - "eviction-hard=memory.available<150Mi,nodefs.available<10%"
+            - "system-reserved=memory=100Mi"
+            - "kube-reserved=memory=100Mi"
+            - "eviction-hard=memory.available<100Mi,nodefs.available<10%"
+          {% if is_infra_node | bool %}
+          node-label:
+            - "node-role.kubernetes.io/infra=true"
+          node-taint:
+            - "node-role.kubernetes.io/infra=true:NoSchedule"
+          {% endif %}
+      register: agent_cfg
 
-    - name: Install K3s agent
+    - name: Install K3s agent (pinned to master version {{ k3s_installed_version }})
       ansible.builtin.shell: |
-        set -e
-        curl -sfL https://get.k3s.io | K3S_URL="https://{{ k3s_master_host }}:6443" K3S_TOKEN="{{ k3s_token }}" sh -
+        set -euo pipefail
+        curl -sfL https://get.k3s.io | sh -
       args:
         executable: /bin/bash
-        creates: /usr/local/bin/k3s
+        creates: /etc/systemd/system/k3s-agent.service
+      environment:
+        INSTALL_K3S_VERSION: "{{ k3s_installed_version }}"
+        K3S_URL: "https://{{ k3s_master_addr }}:6443"
+        K3S_TOKEN: "{{ k3s_token }}"
+      no_log: true
+      register: k3s_agent_install
+
+    - name: Restart K3s agent if config changed on existing install
+      ansible.builtin.systemd:
+        name: k3s-agent
+        state: restarted
+        enabled: true
+      when: agent_cfg.changed and not k3s_agent_install.changed
 
     - name: Ensure K3s agent service is enabled and running
       ansible.builtin.systemd:
@@ -135,10 +191,19 @@
         src: /etc/rancher/k3s/k3s.yaml
         dest: "{{ playbook_dir }}/k3s.yaml"
         flat: true
+
+    - name: Restrict local kubeconfig permissions to owner-only (0600)
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/k3s.yaml"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+
     - name: Rewrite server URL in kubeconfig
       ansible.builtin.replace:
         path: "{{ playbook_dir }}/k3s.yaml"
         regexp: 'https://127\.0\.0\.1:6443'
-        replace: "https://{{ inventory_hostname }}:6443"
+        replace: "https://{{ ansible_host | default(inventory_hostname) }}:6443"
+        mode: "0600"
       delegate_to: localhost
       become: false

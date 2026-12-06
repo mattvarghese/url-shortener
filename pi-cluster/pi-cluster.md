@@ -24,13 +24,13 @@ We will use this topology to build a 10 node Raspberry Pi 3B cluster, and bring 
                                         [Pi 01 - 05]                 [Pi 06 - 10]
 ```
 
-.
+---
 
 # Goal
 
-This file walks you through building the "main" image for the Pis (ubuntu server 26.04), setting up necessary software, cloning to the other 9 Pis, and adjusting the clones, to bring up the RPi3 cluster. It then walks through setting the cluster up as a K3S cluster as well.
+This file walks you through building the "main" image for the Pis (Ubuntu Server 26.04), setting up base software, cloning to the other 9 Pis, adjusting the clones, and configuring SSH/Ansible cluster scripts to bring up the RPi3 cluster. Once the cluster responds to Ansible, continue to [`k3s/README.md`](../k3s/README.md) for the Phase 2 K3s setup.
 
-.
+---
 
 # "main" image
 
@@ -73,9 +73,9 @@ Insert your first 32GB uSD card into your developer workstation, open the Imager
 
 5. **Write:** Click **NEXT** and confirm the write operations. The utility will download the OS binary, format the partitions, flash the image, and run a block verification cycle.
 
-Once the verification finishes, eject the uSD card from your workstation. 
+Once the verification finishes, eject the uSD card from your workstation.
 
-.
+---
 
 ## First Boot
 
@@ -104,7 +104,7 @@ and
 sudo tail -f /var/log/unattended-upgrades/unattended-upgrades-dpkg.log
 ```
 
-.
+---
 
 ## Optimizing the "main" image
 
@@ -122,7 +122,7 @@ snap list
 Wipe out any existing payload snaps discovered in the step above sequentially, making sure to discard the core frameworks last (use the `--purge` flag to completely strip local caches):
 
 ```bash
-# Clear any default application layers first (e.g., lxd if present - there was noe)
+# Clear any default application layers first (e.g., lxd if present - there was none)
 sudo snap remove --purge lxd
 
 # Purge the remaining underlying snap runtime components if present - wasn't
@@ -164,7 +164,7 @@ sudo shutdown -r now
 
 #### Software Architecture Decisions:
 
-* **Docker:** Installed as an alternative containerization engine backend baseline, allowing container execution natively on the host alongside K3s's internal runtimes.
+* **Docker (optional for Phase 1 / disabled in Phase 2):** Installed here if you want standalone host container testing during initial bring-up. Note that K3s bundles its own `containerd` runtime, so Phase 2 ([`k3s/pre-k3s-hardening.yml`](../k3s/pre-k3s-hardening.yml)) stops and disables `docker.service`, `docker.socket`, and system `containerd.service` to reclaim ~80–150 MB of RAM on every 1 GB Pi 3B. If you are going straight to K3s, you can omit `docker.io` here.
 * **XAuth:** Installs the necessary X11 authority engineering mechanisms to safely stream window rendering parameters across an `ssh -X` or `ssh -Y` connection back to your development workstation.
 * **Text Editor (Mousepad vs. Pluma vs. VS Code):** We choose **Mousepad** (the default XFCE editor). It is stripped of heavy runtime plugins, making it vastly lighter than Pluma (MATE). Running VS Code natively on a Pi 3B is extreme overkill for this hardware layer; it consumes upwards of 600–800MB RAM just to open an empty workspace, which would exhaust the node's 1GB memory capacity.
 * **System Monitor (btop vs. htop/Flatpak):** We explicitly choose **btop** to fill our visual monitoring requirements while completely bypassing Flatpak and heavy graphical desktop frontends. While `htop` is a useful baseline text utility, `btop` provides a highly accurate, interactive dashboard interface that streams live per-core wave graphs, network interface usage, and memory tiers over standard SSH tunnels without requiring X11 rendering structures.
@@ -179,12 +179,16 @@ Run the following command to inject this behavior directly into your profile:
 ```bash
 cat << 'EOF' >> ~/.bashrc
 
-# Sudoedit setup
+# Dynamic GUI/TTY editor setup (uses Mousepad over X11, falls back to nano on headless SSH)
 alias mp="mousepad"
-export VISUAL="mousepad"
+if [ -n "${DISPLAY:-}" ]; then
+    export VISUAL="mousepad"
+else
+    export VISUAL="nano"
+fi
+export EDITOR="nano"
 
 EOF
-
 ```
 
 You could source the file to apply the environment configurations to your current terminal session, but instead exit out of SSH and re-login with X
@@ -228,7 +232,8 @@ myupdate() {
 }
 # ==========================================================
 ```
-.
+
+---
 
 ## Preparing the "main" Image for Cloning
 
@@ -281,7 +286,7 @@ sudo shutdown -h now
 
 ```
 
-.
+---
 
 ## Cloning the uSD Cards
 
@@ -292,17 +297,21 @@ Instead of copying the entire raw 32GB footprint of the master card ten separate
 2. Open **`gparted`** (or your preferred graphical partition utility) on your workstation.
 3. Select your uSD card device from the top-right dropdown menu (e.g., `/dev/sda` or `/dev/mmcblk0`).
 4. Select the primary Linux data partition (`ext4`), right-click, and select **Resize/Move**.
-5. Shrink the partition down to a safe boundary below 5GB—ideally **3.7 GB** (`4400 MB`)—leaving the remaining space unallocated.
+5. Shrink the partition down to a safe boundary below 5 GiB—e.g., **~4.3 GiB** (`4400 MB`)—leaving the remaining space unallocated.
 6. Click the green checkmark (**Apply All Operations**) to rewrite the partition tables.
 
 ### 2. Read the Truncated Base segment onto Your Workstation
-Identify your master card's raw block name using `lsblk`. Run `dd` with a strict block limit to extract *only* the first 5GB space containing our data payload, completely ignoring the trailing unallocated dead sectors:
+Identify your master card's raw block device name using `lsblk` (for example `/dev/sda` or `/dev/mmcblk0`).
+
+> **Caution:** Double-check the device path from `lsblk` before running `dd` or `parted` below, and substitute your actual uSD card device name in place of `/dev/sda` so you never overwrite a workstation drive.
+
+Run `dd` with a strict block limit to extract *only* the first 5 GiB space containing our data payload, completely ignoring the trailing unallocated dead sectors:
 
 ```bash
 # Unmount any partitions automatically mounted by your OS desktop environment
 sudo umount /dev/sda*
 
-# Read exactly 5GB of data (1024 blocks of 4MB) to a local raw image file
+# Read exactly 5 GiB of data (1280 blocks of 4MiB) to a local raw image file
 sudo dd if=/dev/sda of=pi_cluster_5g_base.img bs=4M count=1280 status=progress && sync
 
 ```
@@ -355,22 +364,22 @@ sudo umount /mnt/pi_root
 
 *(Physically label each card `Pi 01` through `Pi 10` with a piece of tape as soon as it drops out of the burner to stay organized during hardware rack mounting!)*
 
-.
+---
 
 ## Post-Clone Adjustments & Initial Boot
 
-Because your GL.iNet Opal Router automatically maps your clients natively to local DNS via `<hostname>.lan`, we do not need to configure complex static IP allocation tables or touch network files. Instead, we simply boot the nodes, expand their storage back to maximum capacity, and change their hostnames.
+Because your GL.iNet Opal Router automatically maps your clients natively to local DNS via `<hostname>.lan`, we do not need to configure complex static IP allocation tables or touch network files. Since each card's partition and `ext4` filesystem were already expanded to 100% offline in Step 3 above, we simply boot each node one by one and assign its unique hostname.
 
 To avoid naming collisions on your local network interface, boot and configure your cards sequentially using the following loop:
 
 ### 1. Boot Node 01
 
-Insert the first cloned card into your designated Master node, hook it into Switch #1, and power it on. Because we cleared the machine identifiers, the local router will initially discover it under its default unconfigured name.
+Insert the first cloned card into Node 01 (`pi-01`, on Switch #1) and power it on. *(Note: `pi-10.lan` on Switch #2 will later serve as `[k3s_master]` in `hosts.ini`.)* Because we cleared the machine identifiers, the local router will initially discover it under its default unconfigured name (`pi-main.lan`).
 
 SSH into the node from your workstation:
 
 ```bash
-ssh -Y ubuntu@pi-main.lan
+ssh ubuntu@pi-main.lan
 
 ```
 
@@ -403,13 +412,13 @@ ssh ubuntu@pi-01.lan
 
 Repeat this quick sequence one by one for the remaining cards. Once all 10 cards are completed, your entire network foundation is established, fully updated, optimized, expanded, and ready for global **K3s/Ansible** automated cluster deployment orchestration!
 
-.
+---
 
 ## Power up the cluster
 
 At this point, all 10 uSD cards are on the 10 pis. We can bring up the pis now. When we do so, we see `pi-01.lan` through `pi-10.lan` active on the router's client list. We can ssh into them with password right now. 
 
-.
+---
 
 # Generate & Map SSH Keys for Automated Orchestration
 
@@ -430,7 +439,7 @@ EOF
 
 ```
 
-Source the file to active it immediately in your current window:
+Source the file to activate it immediately in your current window:
 
 ```bash
 source ~/.bashrc
@@ -485,7 +494,7 @@ ssh ubuntu@pi-01.lan "hostname && uptime"
 
 ```
 
-.
+---
 
 # Install and Configure Ansible on Your Laptop
 
@@ -542,7 +551,7 @@ pi-09.lan
 pi-09.lan
 ```
 
-.
+---
 
 # Run the First Cluster-Wide Orchestration
 
@@ -568,41 +577,41 @@ ansible pis -m shell -a "free -h"
 
 ## 3. Create utility scripts
 
-All cluster utility scripts live in `pi-cluster/` and read `../hosts.ini` automatically:
-- `broadcast.sh` — run a command in parallel across all Pis via Ansible.
-- `serialcast.sh` — run a command serially over SSH with live streaming output.
-- `shutdown.sh` — broadcast a confirmed `shutdown` across all Pis.
-- `restart-staggered.sh` — schedule staggered reboots (default 5 min apart).
-- `update.sh` / `update-parallel.sh` — run `sudo myupdate.sh` serially or in parallel with per-node logs.
+All cluster utility scripts live in `pi-cluster/` and share `pi-cluster/_inventory.sh` to read `../hosts.ini` automatically (honoring `[all:vars]` `ansible_user`, `ansible_ssh_private_key_file`, and optional per-host `ansible_host=`/`ansible_user=` overrides):
+- `broadcast.sh <cmd>` — run a command in parallel across all Pis via Ansible.
+- `serialcast.sh <cmd>` — run a command serially over SSH with live streaming output.
+- `shutdown.sh [args...]` — broadcast a confirmed `shutdown` across all Pis (defaults to `-h now`, or pass e.g. `-r now`, `-r +1`, `-c`).
+- `restart-staggered.sh [-y] [interval_minutes]` — schedule confirmed staggered reboots (default 5 min apart).
+- `update.sh` / `update-parallel.sh` — run `sudo /usr/local/bin/myupdate.sh` serially or in parallel with per-node logs in a private `/tmp/pi-update-*` directory.
 - `bulk-scp-up.sh` / `bulk-scp-down.sh` — copy files to or from all Pis.
 
 To allow automation scripts to execute privilege elevation hands-free, we need to instruct the remote OS configuration to allow the `ubuntu` user to run `sudo` without password intervention.
 
 ### Step A: Setup passwordless sudo for `ubuntu`
 
-Run this script from the command line
+Run this loop from your workstation to create `/etc/sudoers.d/90-ubuntu-user` with strict `0440` permissions and syntax validation via `visudo -cf`:
 
 ```bash
 for i in {01..10}; do
   echo "--- Setting up passwordless sudo on pi-$i.lan ---"
-  ssh -t ubuntu@pi-$i.lan "echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/90-ubuntu-user"
+  ssh -t ubuntu@pi-$i.lan "echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/90-ubuntu-user >/dev/null && sudo chmod 0440 /etc/sudoers.d/90-ubuntu-user && sudo visudo -cf /etc/sudoers.d/90-ubuntu-user"
 done
 ```
 
-### Step B: "Cloud-Init" Update
+### Step B: Optional Cloud-Init Persistence
 
-If you only do the above, the next time you reboot the cluster cloud-init will wake up and completely overwrite or ignore the file we just created in Step A. To fix this, we must adjust cloud-init's core profile configuration file. 
+`/etc/sudoers.d/90-ubuntu-user` persists across normal reboots on its own (cloud-init only manages `/etc/sudoers.d/90-cloud-init-users` on first boot or if a node's instance-id changes). If you also want cloud-init to enforce passwordless sudo on future re-provisioning, add a drop-in using the valid plural `users:` schema:
 
 ```bash
-./pi-cluster/broadcast.sh "echo 'user: { name: ubuntu, sudo: [\"ALL=(ALL) NOPASSWD:ALL\"] }' | sudo tee /etc/cloud/cloud.cfg.d/99-custom-user.cfg"
+./pi-cluster/broadcast.sh "printf 'users:\n  - default\n  - name: ubuntu\n    sudo: [\"ALL=(ALL) NOPASSWD:ALL\"]\n' | sudo tee /etc/cloud/cloud.cfg.d/99-custom-user.cfg >/dev/null"
 ```
 
 ### Step C: Test with the `shutdown.sh` script
 
-Now that the authentication barriers are entirely cleared, test the parameterized shutdown script again using the reboot command:
+Now that passwordless SSH and sudo are configured, test the confirmed shutdown script with an immediate reboot (`-r now`; omitting `now` schedules Ubuntu's default `+1` minute delay):
 
 ```bash
-./pi-cluster/shutdown.sh -r
+./pi-cluster/shutdown.sh -r now
 ```
 
 ## 4. Create `apt upgrade` Utility
@@ -636,6 +645,6 @@ Because `/usr/local/bin` is in the default execution `$PATH` for every user (inc
 
 Once all 10 Pis pass `ansible pis -m ping`, continue to **[`k3s/README.md`](../k3s/README.md)** for the full 1 GB Raspberry Pi 3B K3s setup:
 
-1. **`k3s/pre-k3s-hardening.yml`** — verifies memory cgroups, stops/disables Docker + system `containerd`, sets `gpu_mem=16`, disables swap, sets `vm.swappiness=1`, and staggers reboots 1 minute apart.
-2. **`k3s/install-k3s.yml`** — installs a lean K3s control plane on `[k3s_master]` (`pi-10.lan`), joins `[k3s_workers]` (`pi-01.lan`–`pi-09.lan`) in batches of 3, and fetches the kubeconfig.
-3. **`k3s/setup-infra.yml`** — labels and taints `[k3s_infra]` (`pi-09.lan`) and deploys Traefik (ports 80/443) + `metrics-server` onto it, keeping `pi-01.lan`–`pi-08.lan` free for application workloads.
+1. **`k3s/pre-k3s-hardening.yml`** — verifies memory cgroups, installs `linux-modules-extra-raspi` (`vxlan`/`zram`), stops/disables Docker + system `containerd`, sets `gpu_mem=16`, disables non-zram swap, sets `vm.swappiness=1` on workers, caps `systemd-journald` disk usage, and staggers reboots 1 minute apart.
+2. **`k3s/install-k3s.yml`** — configures `zram` and installs a lean K3s control plane (`disable-agent: true`, `egress-selector-mode: pod`, `disable-helm-controller: true`, `tls-san`) on `[k3s_master]` (`pi-10.lan`), joins `[k3s_workers]` (`pi-01.lan`–`pi-09.lan`) in batches of 3 pinned to the master's exact K3s version, and fetches the `0600` kubeconfig.
+3. **`k3s/setup-infra.yml`** — ensures `[k3s_infra]` (`pi-09.lan`) is labeled/tainted and deploys Traefik v3.8 (ports 80/443) + Kustomized `metrics-server` v0.8.1 onto it, keeping `pi-01.lan`–`pi-08.lan` free for application workloads.

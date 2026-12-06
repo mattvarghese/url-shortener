@@ -546,14 +546,14 @@ pi-09.lan
 
 # Run the First Cluster-Wide Orchestration
 
-Let's run a live diagnostic check from the **repository root** to prove your laptop controls the entire 10-node array.
+Let's run a live diagnostic check from the **repository root** (`ansible.cfg` automatically points to `hosts.ini`, so `-i hosts.ini` is not needed) to prove your laptop controls the entire 10-node array.
 
 ## 1. Test the Global Ping
 
 Execute an Ansible ad-hoc ping module test. This confirms Python is happy on the nodes and authentication handles correctly:
 
 ```bash
-ansible pis -i hosts.ini -m ping
+ansible pis -m ping
 ```
 
 You should see a glorious wall of 10 green `"ping": "pong"` success status returns.
@@ -563,7 +563,7 @@ You should see a glorious wall of 10 green `"ping": "pong"` success status retur
 Let's see exactly how much memory your snap-purged base OS images are consuming before K3s lands:
 
 ```bash
-ansible pis -i hosts.ini -m shell -a "free -h"
+ansible pis -m shell -a "free -h"
 ```
 
 ## 3. Create utility scripts
@@ -618,7 +618,7 @@ The script lives at `pi-cluster/myupdate.sh` and uses non-interactive `apt-get` 
 From the repository root, use Ansible's built-in ad-hoc `copy` module to safely push the executable file straight to `/usr/local/bin/myupdate.sh` on every node:
 
 ```bash
-ansible pis -i hosts.ini -m copy -a "src=pi-cluster/myupdate.sh dest=/usr/local/bin/myupdate.sh mode=0755" --become
+ansible pis -m copy -a "src=pi-cluster/myupdate.sh dest=/usr/local/bin/myupdate.sh mode=0755" --become
 ```
 
 ### C. Execute it
@@ -634,7 +634,7 @@ Because `/usr/local/bin` is in the default execution `$PATH` for every user (inc
 
 ## What's Next? (K3s Cluster Setup)
 
-Once all 10 Pis pass `ansible pis -i hosts.ini -m ping`, continue to **[`k3s/README.md`](../k3s/README.md)** for the full 1 GB Raspberry Pi 3B K3s setup:
+Once all 10 Pis pass `ansible pis -m ping`, continue to **[`k3s/README.md`](../k3s/README.md)** for the full 1 GB Raspberry Pi 3B K3s setup:
 
 1. **`k3s/pre-k3s-hardening.yml`** — verifies memory cgroups, stops/disables Docker + system `containerd`, sets `gpu_mem=16`, disables swap, sets `vm.swappiness=1`, and staggers reboots 1 minute apart.
 2. **`k3s/install-k3s.yml`** — installs a lean K3s control plane on `[k3s_master]` (`pi-10.lan`), joins `[k3s_workers]` (`pi-01.lan`–`pi-09.lan`) in batches of 3, and fetches the kubeconfig.

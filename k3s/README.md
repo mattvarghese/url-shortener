@@ -59,14 +59,14 @@ Inventory groups come from `../hosts.ini`:
 ```
 - `hosts: pis` targets all nodes; `become: true` runs as root.
 - First checks `/sys/fs/cgroup/cgroup.controllers`: on **Ubuntu 26.04 for Pi**, `memory` is already enabled by default in the kernel, so the task exits cleanly with no file edits and no reboot.
-- If `memory` is *not* active (e.g., on older Ubuntu or Raspberry Pi OS images), it auto-detects `cmdline.txt` across `/boot/firmware/current/cmdline.txt` (Ubuntu 26.04 A/B layout), `/boot/firmware/cmdline.txt`, and `/boot/cmdline.txt`, appends any missing tokens (`cgroup_enable=memory` and `cgroup_memory=1`), and prints `CHANGED` so Task 5 triggers a reboot only when needed.
+- If `memory` is *not* active (e.g., on older Ubuntu or Raspberry Pi OS images), it auto-detects `cmdline.txt` across `/boot/firmware/current/cmdline.txt` (Ubuntu 26.04 A/B layout), `/boot/firmware/cmdline.txt`, and `/boot/cmdline.txt`, appends any missing tokens (`cgroup_enable=memory` and `cgroup_memory=1`), and prints `CHANGED` so Task 7 triggers a reboot only when needed.
 
 **Why (`cgroup_enable=memory cgroup_memory=1`):**
 - Linux **cgroups** (control groups) are how the kernel meters and caps CPU, memory, and I/O per container.
 - On many Raspberry Pi kernels (Raspberry Pi OS and older Ubuntu for Pi releases), the **memory cgroup controller** is disabled at boot by default to save a few megabytes of kernel RAM overhead on small boards.
 - `cgroup_enable=memory` tells the kernel to activate the memory cgroup subsystem, and `cgroup_memory=1` enables memory accounting/limits within it (both are standard on Raspberry Pi boot configs across cgroup v1/v2 kernels).
 - Without memory cgroups enabled, `kubelet` and `containerd` cannot enforce pod `resources.limits.memory`, track per-pod memory usage, isolate OOM kills to a single container, or trigger memory-pressure eviction—and K3s will refuse to start.
-- Because kernel command-line parameters in `cmdline.txt` are only read by the bootloader at startup, a **reboot** (Task 5) is required whenever `cmdline.txt` is modified.
+- Because kernel command-line parameters in `cmdline.txt` are only read by the bootloader at startup, a **reboot** (Task 7) is required whenever `cmdline.txt` is modified.
 
 ### Task 2 — Stop and disable Docker and system containerd
 ```yaml
@@ -391,30 +391,30 @@ kubectl version --client
 
 ## How to run
 
-Run all commands below from the **repository root**:
+Run all commands below from the **repository root** (`ansible.cfg` automatically sets `inventory = hosts.ini`, `forks = 10`, and `timeout = 60`, so `-i hosts.ini` is not needed):
 
 ### 1. Unlock your SSH key & verify connectivity
 Ensure the key referenced in `hosts.ini` (`~/.ssh/id_ed25519`) is loaded in `ssh-agent` and confirm all 10 Pis respond with `pong`:
 ```bash
 ssh-add -l || ssh-add ~/.ssh/id_ed25519
-ansible pis -i hosts.ini -m ping
+ansible pis -m ping
 ```
 
 ### 2. Run pre-K3s hardening
 ```bash
-ansible-playbook -i hosts.ini k3s/pre-k3s-hardening.yml
+ansible-playbook k3s/pre-k3s-hardening.yml
 ```
-All 10 nodes run in parallel; any nodes whose boot config (`cmdline.txt` or `config.txt` for `gpu_mem=16`) changed will stagger their reboots **1 minute apart** (`pre_reboot_delay`) to avoid DHCP bursts on the router, with a 10-minute wait per node. Re-running this playbook later is safe and skips rebooting nodes already configured.
+All 10 nodes run in parallel; any nodes whose boot config (`cmdline.txt` or `config.txt` for `gpu_mem=16`) changed will stagger their reboots **1 minute apart** (`pre_reboot_delay`) to avoid DHCP bursts on the router, with a 10-minute wait per node after reboot starts. Re-running this playbook later is safe and skips rebooting nodes already configured.
 
 ### 3. Install K3s across the cluster
 ```bash
-ansible-playbook -i hosts.ini k3s/install-k3s.yml
+ansible-playbook k3s/install-k3s.yml
 ```
 This installs the K3s server on `pi-10.lan`, joins `pi-01.lan`–`pi-09.lan` as worker agents in parallel batches of 3 (`serial: 3`), and fetches the rewritten admin kubeconfig to `k3s/k3s.yaml`.
 
 ### 4. Deploy Traefik + `metrics-server` on the infra node (`pi-09.lan`)
 ```bash
-ansible-playbook -i hosts.ini k3s/setup-infra.yml
+ansible-playbook k3s/setup-infra.yml
 ```
 This labels and taints `pi-09` as your dedicated infra/edge node, deploys Traefik bound to ports `80`/`443` on `pi-09.lan`, deploys `metrics-server` pinned to `pi-09`, and waits for both pods to become Ready.
 

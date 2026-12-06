@@ -7,7 +7,7 @@ This directory contains two Ansible playbooks:
 
 Inventory groups come from `../hosts.ini`:
 - `[pis]` — all 10 nodes
-- `[k3s_master]` — `pi-03.lan` (single server/control plane)
+- `[k3s_master]` — `pi-10.lan` (single server/control plane)
 - `[k3s_workers]` — the other 9 nodes
 
 ---
@@ -27,23 +27,31 @@ Inventory groups come from `../hosts.ini`:
   ansible.builtin.shell: |
     set -e
     F=/boot/firmware/cmdline.txt
-    grep -q 'cgroup_enable=memory' "$F" || sed -i 's/$/ cgroup_enable=memory cgroup_memory=1/' "$F"
+    changed=0
+    for tok in cgroup_enable=memory cgroup_memory=1; do
+      if ! grep -qE "(^|[[:space:]])${tok}([[:space:]]|$)" "$F"; then
+        sed -i "s/$/ ${tok}/" "$F"
+        changed=1
+      fi
+    done
+    if [ "$changed" -eq 1 ]; then
+      echo "CHANGED"
+    fi
   args:
     executable: /bin/bash
   register: cg
-  changed_when: cg.rc == 0
+  changed_when: "'CHANGED' in cg.stdout"
 ```
-- `hosts: pis` targets all nodes.
-- `become: true` runs as root.
-- `shell` runs a bash snippet:
-  - `set -e` → fail on any error.
-  - `F=...` → path to the Pi boot command line.
-  - `grep -q 'cgroup_enable=memory'` → checks if the token already exists.
-  - `|| sed -i 's/$/ .../'` → only if missing, append both tokens to the end of the single cmdline line.
-- `register: cg` stores the result (rc, stdout, etc.).
-- `changed_when: cg.rc == 0` marks the task as "changed" when the command succeeded (rc 0). (Note: rc 0 happens even when grep matched and nothing was appended; this is a minor imprecision but harmless.)
+- `hosts: pis` targets all nodes; `become: true` runs as root.
+- Checks `/boot/firmware/cmdline.txt` for each token (`cgroup_enable=memory` and `cgroup_memory=1`) and appends any missing one to the single kernel command line.
+- Only prints `CHANGED` when the file was actually modified, so `changed_when: "'CHANGED' in cg.stdout"` makes the task genuinely idempotent and avoids unnecessary reboots on repeat runs.
 
-Why: K3s/containerd refuses to start without memory cgroups enabled on the kernel command line on Raspberry Pi OS / Ubuntu firmware boot.
+**Why (`cgroup_enable=memory cgroup_memory=1`):**
+- Linux **cgroups** (control groups) are how the kernel meters and caps CPU, memory, and I/O per container.
+- On Raspberry Pi kernels (Raspberry Pi OS and Ubuntu for Pi), the **memory cgroup controller** is disabled at boot by default to save a few megabytes of kernel RAM overhead on small boards.
+- `cgroup_enable=memory` tells the kernel to activate the memory cgroup subsystem, and `cgroup_memory=1` enables memory accounting/limits within it (both are standard on Raspberry Pi boot configs across cgroup v1/v2 kernels).
+- Without memory cgroups enabled, `kubelet` and `containerd` cannot enforce pod `resources.limits.memory`, track per-pod memory usage, isolate OOM kills to a single container, or trigger memory-pressure eviction—and K3s will refuse to start.
+- Because kernel command-line parameters in `/boot/firmware/cmdline.txt` are only read by the bootloader at startup, a **reboot** (Task 5) is required for the change to take effect.
 
 ### Task 2 — Disable swap now
 ```yaml
@@ -52,11 +60,9 @@ Why: K3s/containerd refuses to start without memory cgroups enabled on the kerne
   changed_when: false
   failed_when: false
 ```
-- Runs `swapoff -a` to turn off all swap immediately.
-- `changed_when: false` → never report as changed (idempotent-ish reporting).
+- Runs `swapoff -a` to turn off all active swap devices/files immediately.
+- `changed_when: false` → never report as changed.
 - `failed_when: false` → don't fail the play if swap was already off.
-
-Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want predictable memory pressure, not disk thrash.
 
 ### Task 3 — Remove swap entries from fstab
 ```yaml
@@ -66,8 +72,11 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     regexp: '\sswap\s'
     state: absent
 ```
-- `lineinfile` with `state: absent` deletes any line matching the regex `\sswap\s` (a swap mount line).
-- Ensures swap stays off after reboot.
+- `lineinfile` with `state: absent` deletes any line matching `\sswap\s` (a swap mount entry) so swap stays disabled after reboot.
+
+**Why turn off swap (Tasks 2 & 3):**
+- **Kubernetes scheduling & predictability:** Kubernetes assumes a node's memory capacity is real RAM. With swap enabled, pods can quietly spill onto disk instead of hitting their memory limit and failing/evicting cleanly, causing unpredictable latency spikes and breaking kubelet's memory-pressure calculations (kubelet also rejects swap by default unless explicitly configured otherwise).
+- **MicroSD performance & lifespan on Pi 3B:** Each Pi 3B has 1GB RAM and boots off a microSD card. Swapping to a uSD card causes severe I/O stalls (thrashing that can make the node miss K3s heartbeats and go `NotReady`) and burns through flash write endurance. It is much better for a runaway container to be OOM-killed quickly than to freeze the node.
 
 ### Task 4 — Set swappiness
 ```yaml
@@ -78,8 +87,11 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     state: present
     reload: true
 ```
-- Sets `vm.swappiness=1` in `/etc/sysctl.conf` (or sysctl.d) and applies it live via `sysctl --system` (`reload: true`).
-- Makes the kernel avoid swapping unless absolutely necessary.
+- Sets `vm.swappiness=1` persistently in sysctl config and applies it immediately via `sysctl --system` (`reload: true`).
+
+**Why set `vm.swappiness=1` if swap is already turned off?**
+- **Defense in depth:** When no swap is active, `vm.swappiness` has no swap device to write to—it acts as a safety net in case swap or `zram` is ever re-enabled later (for example, by a package, image, or manual troubleshooting).
+- **Why `1` instead of `0`:** `vm.swappiness` controls how aggressively the kernel prefers swapping anonymous memory vs. dropping filesystem page cache (range `0–200`, Ubuntu default `60`). Setting it to `1` tells the kernel to avoid swapping as much as possible and reclaim file cache first, while still allowing emergency swapping if swap is ever present—avoiding subtle OOM/reclaim quirks that `0` can trigger on some Linux kernel versions.
 
 ### Task 5 — Reboot if cmdline changed
 ```yaml
@@ -88,20 +100,26 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     reboot_timeout: 300
   when: cg.changed
 ```
-- `reboot` module reboots the node and waits for SSH to come back.
-- `reboot_timeout: 300` → wait up to 5 minutes.
-- `when: cg.changed` → only reboot if the cgroup edit actually changed the file.
+- `reboot` module reboots the node and waits for SSH to come back (up to 5 minutes).
+- `when: cg.changed` → only reboots nodes where `/boot/firmware/cmdline.txt` was actually modified.
 
 ---
 
 ## `install-k3s.yml`
 
+This playbook is structured as **three sequential plays**:
+1. **Play 1 (Master)** — installs the K3s control plane on `pi-10.lan` and reads its cluster join token into memory.
+2. **Play 2 (Workers)** — installs K3s agents on the other 9 nodes in parallel, joining them to the master using that token.
+3. **Play 3 (Kubeconfig)** — copies the admin `kubeconfig` to your workstation and rewrites its server address so `kubectl` can talk to the cluster remotely.
+
 ### Play 1 — Master install
 ```yaml
 - name: Install K3s server on master
-  hosts: k3s_master       # only pi-03.lan
+  hosts: k3s_master       # only pi-10.lan
   become: true
 ```
+- **Why `pi-10.lan` as master:** The single K3s master is your cluster's single point of failure and runs a steady 24/7 baseline load (~350–500 MB RAM plus continuous CPU/uSD I/O). Putting it on the coolest node in the rack (`pi-10.lan`) gives the control plane the most thermal headroom.
+- **Note on scheduling:** Unlike `kubeadm`, K3s does not taint the server node by default, so workloads can also land on `pi-10.lan` unless you explicitly add a `NoSchedule` or `PreferNoSchedule` taint.
 
 #### Task 1.1 — Install K3s server
 ```yaml
@@ -111,10 +129,12 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     curl -sfL https://get.k3s.io | sh -
   args:
     executable: /bin/bash
-  creates: /usr/local/bin/k3s
+    creates: /usr/local/bin/k3s
 ```
-- Downloads and runs the official K3s installer, which installs K3s as a systemd service (`k3s.service`) and starts it.
-- `creates: /usr/local/bin/k3s` → skips if already installed (idempotency guard).
+- Downloads and runs the official K3s installer, which sets up and starts `k3s.service` as a systemd unit.
+- `creates: /usr/local/bin/k3s` → skips the task if K3s is already installed (idempotency guard).
+
+**What this installs on the master:** A single lightweight binary providing the full Kubernetes control plane (`kube-apiserver`, `kube-controller-manager`, `kube-scheduler`), an embedded SQLite datastore (instead of heavier etcd), `containerd`, Flannel CNI networking, CoreDNS, Traefik ingress, and `metrics-server`, listening on TCP port `6443`.
 
 #### Task 1.2 — Wait for node-token
 ```yaml
@@ -123,7 +143,9 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     path: /var/lib/rancher/k3s/server/node-token
     timeout: 120
 ```
-- Blocks until the server has written its join token file (up to 2 minutes).
+- Blocks until the server finishes bootstrapping and writes its join token file (up to 2 minutes).
+
+**Why:** On a Pi 3B, first-time K3s startup (generating TLS certificates, initializing the datastore, and writing the join token) takes a little time after the installer exits. Waiting avoids a race condition in the next task.
 
 #### Task 1.3 — Read node token
 ```yaml
@@ -132,7 +154,9 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     src: /var/lib/rancher/k3s/server/node-token
   register: node_token_raw
 ```
-- `slurp` reads the file and base64-encodes it into `node_token_raw.content`.
+- `slurp` reads the root-owned (`0600`) token file over Ansible and base64-encodes it into `node_token_raw.content`.
+
+**Why:** Using `slurp` keeps the join secret in Ansible memory rather than writing a temporary file to disk on your workstation.
 
 #### Task 1.4 — Expose token as fact
 ```yaml
@@ -141,8 +165,10 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     k3s_token: "{{ node_token_raw.content | b64decode | trim }}"
     k3s_url: "https://{{ inventory_hostname }}:6443"
 ```
-- Decodes the token and trims whitespace; stores as a host fact `k3s_token` on the master.
-- `k3s_url` records the API endpoint (not strictly used later, but documented).
+- Decodes the base64 token, strips the trailing newline (`trim`), and stores `k3s_token` as a host fact on `pi-10.lan`.
+- `k3s_url` records the API endpoint for reference.
+
+---
 
 ### Play 2 — Agent install
 ```yaml
@@ -153,7 +179,9 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     k3s_master_host: "{{ hostvars[groups['k3s_master'][0]]['inventory_hostname'] }}"
     k3s_token: "{{ hostvars[groups['k3s_master'][0]]['k3s_token'] }}"
 ```
-- `hostvars[groups['k3s_master'][0]]` looks up the first (only) master host's variables, including the `k3s_token` fact set in Play 1. This is how the token flows from master to workers.
+- `hostvars[groups['k3s_master'][0]]` reads variables from the first (and only) host in `[k3s_master]`, pulling both its hostname (`pi-10.lan`) and the `k3s_token` fact captured in Play 1.
+
+**Why:** This dynamically wires the workers to whichever node is listed under `[k3s_master]` in `../hosts.ini`—no hardcoded master hostname or manually copy-pasted tokens.
 
 #### Task 2.1 — Install K3s agent
 ```yaml
@@ -163,10 +191,14 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
     curl -sfL https://get.k3s.io | K3S_URL="https://{{ k3s_master_host }}:6443" K3S_TOKEN="{{ k3s_token }}" sh -
   args:
     executable: /bin/bash
-  creates: /usr/local/bin/k3s
+    creates: /usr/local/bin/k3s
 ```
-- Same installer, but with `K3S_URL` and `K3S_TOKEN` env vars → installs in agent mode and joins the master.
-- `creates` guard skips re-install.
+- Runs the same installer with `K3S_URL` and `K3S_TOKEN` set, which tells the script to install in **agent (worker) mode** (`k3s-agent.service`) and register with the master over HTTPS port `6443`.
+- `creates: /usr/local/bin/k3s` skips workers that are already installed.
+
+**Why agent mode is lightweight:** Workers only run `kubelet`, `containerd`, `kube-proxy`, and Flannel—no API server, scheduler, or datastore—keeping their idle footprint around ~100–150 MB RAM so most of each Pi's 1 GB RAM stays available for pods.
+
+---
 
 ### Play 3 — Fetch kubeconfig
 ```yaml
@@ -180,36 +212,90 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
 - name: Copy kubeconfig to control machine
   ansible.builtin.fetch:
     src: /etc/rancher/k3s/k3s.yaml
-    dest: ./k3s.yaml
+    dest: "{{ playbook_dir }}/k3s.yaml"
     flat: true
 ```
-- `fetch` copies a file from the remote master to the Ansible control machine (your base laptop), flattening the path to `./k3s.yaml` (next to the playbook).
+- `fetch` copies `/etc/rancher/k3s/k3s.yaml` from `pi-10.lan` to `k3s/k3s.yaml` on your control machine (`flat: true` avoids creating nested hostname directories, and `playbook_dir` ensures the path is consistent regardless of your working directory).
+
+**Why you keep (don't delete) `k3s.yaml`:** This file is your cluster's admin `kubeconfig`—it contains the API server URL, CA certificate, and admin client certificate/key that `kubectl` needs on **every** command. It is listed in `.gitignore` so credentials aren't accidentally committed.
 
 #### Task 3.2 — Rewrite server URL
 ```yaml
 - name: Rewrite server URL in kubeconfig
   ansible.builtin.replace:
-    path: ./k3s.yaml
+    path: "{{ playbook_dir }}/k3s.yaml"
     regexp: 'https://127\.0\.0\.1:6443'
     replace: "https://{{ inventory_hostname }}:6443"
   delegate_to: localhost
   become: false
 ```
-- The default kubeconfig points at `127.0.0.1:6443` (localhost on the master). This rewrites it to `https://pi-03.lan:6443` so your laptop can reach the API server.
-- `delegate_to: localhost` + `become: false` → runs the edit on your control machine (where the fetched file lives), without sudo.
+- Rewrites `https://127.0.0.1:6443` to `https://pi-10.lan:6443` inside the fetched local file.
+- `delegate_to: localhost` + `become: false` runs the edit on your workstation without sudo.
+
+**Why:** K3s generates `/etc/rancher/k3s/k3s.yaml` pointing at `127.0.0.1:6443` so local `kubectl` works on the master itself. On your workstation, `127.0.0.1` would point to your laptop instead of `pi-10.lan`, so it must be rewritten to the master's LAN hostname.
+
+---
+
+## Preparing the Base / Connecting Machine
+
+One-time setup on your workstation (e.g., Linux `amd64` laptop) before running the playbooks or connecting with `kubectl`:
+
+### 1. Install Ansible and `ansible.posix`
+`pre-k3s-hardening.yml` uses the `ansible.posix.sysctl` module:
+```bash
+sudo apt update && sudo apt install -y ansible
+ansible-galaxy collection list ansible.posix || ansible-galaxy collection install ansible.posix
+```
+
+### 2. Install `kubectl`
+Download the official stable Linux `kubectl` binary, verify its SHA-256 checksum, and install it to `/usr/local/bin/kubectl` (replace `amd64` with `arm64` if running on an ARM workstation):
+```bash
+KUBECTL_VERSION="$(curl -L -s https://dl.k8s.io/release/stable.txt)"
+curl -LO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+curl -LO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
+sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+rm kubectl kubectl.sha256
+kubectl version --client
+```
 
 ---
 
 ## How to run
-From the repository root:
+
+Run all commands below from the **repository root**:
+
+### 1. Unlock your SSH key & verify connectivity
+Ensure the key referenced in `hosts.ini` (`~/.ssh/id_ed25519`) is loaded in `ssh-agent` and confirm all 10 Pis respond with `pong`:
 ```bash
-ansible-playbook -i hosts.ini k3s/pre-k3s-hardening.yml
-ansible-playbook -i hosts.ini k3s/install-k3s.yml
+ssh-add -l || ssh-add ~/.ssh/id_ed25519
+ansible pis -i hosts.ini -m ping
 ```
 
-## Verify
+### 2. Run pre-K3s hardening
 ```bash
+ansible-playbook -i hosts.ini k3s/pre-k3s-hardening.yml
+```
+Any nodes whose `/boot/firmware/cmdline.txt` needed the memory cgroup flags will automatically reboot, and Ansible will wait (up to 5 minutes) for SSH to come back before finishing. Re-running this playbook later is safe and will skip rebooting nodes that already have the flags.
+
+### 3. Install K3s across the cluster
+```bash
+ansible-playbook -i hosts.ini k3s/install-k3s.yml
+```
+This installs the K3s server on `pi-10.lan`, joins `pi-01.lan`–`pi-09.lan` as worker agents in parallel, and fetches the rewritten admin kubeconfig to `k3s/k3s.yaml`.
+
+### 4. Verify with `kubectl`
+```bash
+chmod 600 k3s/k3s.yaml
 export KUBECONFIG=k3s/k3s.yaml
 kubectl get nodes
 ```
-All 10 should show `Ready`.
+All 10 nodes should come up `Ready`, with `pi-10` showing role `control-plane,master` (or `control-plane`).
+
+> **Tip:** To avoid exporting `KUBECONFIG` in every new terminal (and to keep cluster credentials outside the git repo), move the file into the default location:
+> ```bash
+> mkdir -p ~/.kube
+> mv k3s/k3s.yaml ~/.kube/config
+> chmod 600 ~/.kube/config
+> kubectl get nodes
+> ```

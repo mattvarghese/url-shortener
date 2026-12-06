@@ -7,11 +7,20 @@
       ansible.builtin.shell: |
         set -e
         F=/boot/firmware/cmdline.txt
-        grep -q 'cgroup_enable=memory' "$F" || sed -i 's/$/ cgroup_enable=memory cgroup_memory=1/' "$F"
+        changed=0
+        for tok in cgroup_enable=memory cgroup_memory=1; do
+          if ! grep -qE "(^|[[:space:]])${tok}([[:space:]]|$)" "$F"; then
+            sed -i "s/$/ ${tok}/" "$F"
+            changed=1
+          fi
+        done
+        if [ "$changed" -eq 1 ]; then
+          echo "CHANGED"
+        fi
       args:
         executable: /bin/bash
       register: cg
-      changed_when: cg.rc == 0
+      changed_when: "'CHANGED' in cg.stdout"
 
     - name: Disable swap now
       ansible.builtin.command: swapoff -a

@@ -9,7 +9,7 @@
         curl -sfL https://get.k3s.io | sh -
       args:
         executable: /bin/bash
-      creates: /usr/local/bin/k3s
+        creates: /usr/local/bin/k3s
 
     - name: Wait for node-token
       ansible.builtin.wait_for:
@@ -39,7 +39,7 @@
         curl -sfL https://get.k3s.io | K3S_URL="https://{{ k3s_master_host }}:6443" K3S_TOKEN="{{ k3s_token }}" sh -
       args:
         executable: /bin/bash
-      creates: /usr/local/bin/k3s
+        creates: /usr/local/bin/k3s
 
 - name: Fetch kubeconfig to control machine
   hosts: k3s_master
@@ -48,11 +48,11 @@
     - name: Copy kubeconfig to control machine
       ansible.builtin.fetch:
         src: /etc/rancher/k3s/k3s.yaml
-        dest: ./k3s.yaml
+        dest: "{{ playbook_dir }}/k3s.yaml"
         flat: true
     - name: Rewrite server URL in kubeconfig
       ansible.builtin.replace:
-        path: ./k3s.yaml
+        path: "{{ playbook_dir }}/k3s.yaml"
         regexp: 'https://127\.0\.0\.1:6443'
         replace: "https://{{ inventory_hostname }}:6443"
       delegate_to: localhost

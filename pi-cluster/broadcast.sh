@@ -8,12 +8,12 @@ if [ $# -eq 0 ]; then
     exit 1
 fi
 
-# Ensure hosts.ini exists in the same folder
+# Ensure hosts.ini exists in the parent folder
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INVENTORY="${SCRIPT_DIR}/hosts.ini"
+INVENTORY="${SCRIPT_DIR}/../hosts.ini"
 
 if [ ! -f "$INVENTORY" ]; then
-    echo "Error: hosts.ini not found in ${SCRIPT_DIR}"
+    echo "Error: hosts.ini not found at ${INVENTORY}"
     exit 1
 fi
 

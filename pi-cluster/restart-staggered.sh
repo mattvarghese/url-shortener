@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INVENTORY="${SCRIPT_DIR}/hosts.ini"
+INVENTORY="${SCRIPT_DIR}/../hosts.ini"
 INTERVAL_MINUTES="${1:-5}"
 
 if [ ! -f "$INVENTORY" ]; then
-    echo "Error: hosts.ini not found in ${SCRIPT_DIR}"
+    echo "Error: hosts.ini not found at ${INVENTORY}"
     exit 1
 fi
 

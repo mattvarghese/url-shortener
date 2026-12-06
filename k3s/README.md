@@ -201,15 +201,15 @@ Why: swapping on a uSD card causes severe I/O latency; with 1GB RAM we want pred
 ---
 
 ## How to run
+From the repository root:
 ```bash
-cd pi-cluster
 ansible-playbook -i hosts.ini k3s/pre-k3s-hardening.yml
 ansible-playbook -i hosts.ini k3s/install-k3s.yml
 ```
 
 ## Verify
 ```bash
-export KUBECONFIG=pi-cluster/k3s.yaml
+export KUBECONFIG=k3s/k3s.yaml
 kubectl get nodes
 ```
 All 10 should show `Ready`.

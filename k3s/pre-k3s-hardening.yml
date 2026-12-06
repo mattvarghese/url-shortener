@@ -36,6 +36,27 @@
       register: cg
       changed_when: "'CHANGED' in cg.stdout"
 
+    - name: Stop and disable Docker and system containerd (K3s bundles its own containerd)
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop:
+        - docker.service
+        - docker.socket
+        - containerd.service
+      failed_when: false
+
+    - name: Minimize GPU memory split for headless Pi 3B
+      ansible.builtin.blockinfile:
+        path: /boot/firmware/config.txt
+        marker: "# {mark} ANSIBLE MANAGED K3S GPU MEM"
+        create: false
+        block: |
+          [all]
+          gpu_mem=16
+      register: gpu_cfg
+
     - name: Disable swap now
       ansible.builtin.command: swapoff -a
       changed_when: false
@@ -54,7 +75,7 @@
         state: present
         reload: true
 
-    - name: Reboot nodes to apply cgroups
+    - name: Reboot nodes to apply boot config changes
       ansible.builtin.reboot:
         reboot_timeout: 300
-      when: cg.changed
+      when: cg.changed or gpu_cfg.changed

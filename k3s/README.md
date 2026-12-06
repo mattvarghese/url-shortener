@@ -67,7 +67,40 @@ Inventory groups come from `../hosts.ini`:
 - Without memory cgroups enabled, `kubelet` and `containerd` cannot enforce pod `resources.limits.memory`, track per-pod memory usage, isolate OOM kills to a single container, or trigger memory-pressure eviction—and K3s will refuse to start.
 - Because kernel command-line parameters in `cmdline.txt` are only read by the bootloader at startup, a **reboot** (Task 5) is required whenever `cmdline.txt` is modified.
 
-### Task 2 — Disable swap now
+### Task 2 — Stop and disable Docker and system containerd
+```yaml
+- name: Stop and disable Docker and system containerd (K3s bundles its own containerd)
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop:
+    - docker.service
+    - docker.socket
+    - containerd.service
+  failed_when: false
+```
+- Stops and disables `docker.service`, `docker.socket`, and the system `containerd.service` (ignoring nodes where they aren't installed).
+
+**Why:** K3s bundles and manages its own `containerd` runtime. Leaving `docker.io` and a second system `containerd` running wastes **~80–150 MB of RAM** on every 1 GB Pi 3B.
+
+### Task 3 — Minimize GPU memory split for headless Pi 3B
+```yaml
+- name: Minimize GPU memory split for headless Pi 3B
+  ansible.builtin.blockinfile:
+    path: /boot/firmware/config.txt
+    marker: "# {mark} ANSIBLE MANAGED K3S GPU MEM"
+    create: false
+    block: |
+      [all]
+      gpu_mem=16
+  register: gpu_cfg
+```
+- Appends an `[all]` + `gpu_mem=16` block to `/boot/firmware/config.txt` (putting `[all]` ensures Pi 3B reads it even if a `[pi4]` or `[pi5]` section appeared earlier in the file).
+
+**Why:** Headless Pi 3B nodes don't need the default 64–76 MB reserved for the VideoCore GPU. Setting `gpu_mem=16` reclaims **~50–60 MB of usable RAM** on every node (applied on reboot).
+
+### Task 4 — Disable swap now
 ```yaml
 - name: Disable swap now
   ansible.builtin.command: swapoff -a
@@ -78,7 +111,7 @@ Inventory groups come from `../hosts.ini`:
 - `changed_when: false` → never report as changed.
 - `failed_when: false` → don't fail the play if swap was already off.
 
-### Task 3 — Remove swap entries from fstab
+### Task 5 — Remove swap entries from fstab
 ```yaml
 - name: Remove swap entries from fstab
   ansible.builtin.lineinfile:
@@ -88,11 +121,11 @@ Inventory groups come from `../hosts.ini`:
 ```
 - `lineinfile` with `state: absent` deletes any line matching `\sswap\s` (a swap mount entry) so swap stays disabled after reboot.
 
-**Why turn off swap (Tasks 2 & 3):**
+**Why turn off swap (Tasks 4 & 5):**
 - **Kubernetes scheduling & predictability:** Kubernetes assumes a node's memory capacity is real RAM. With swap enabled, pods can quietly spill onto disk instead of hitting their memory limit and failing/evicting cleanly, causing unpredictable latency spikes and breaking kubelet's memory-pressure calculations (kubelet also rejects swap by default unless explicitly configured otherwise).
 - **MicroSD performance & lifespan on Pi 3B:** Each Pi 3B has 1GB RAM and boots off a microSD card. Swapping to a uSD card causes severe I/O stalls (thrashing that can make the node miss K3s heartbeats and go `NotReady`) and burns through flash write endurance. It is much better for a runaway container to be OOM-killed quickly than to freeze the node.
 
-### Task 4 — Set swappiness
+### Task 6 — Set swappiness
 ```yaml
 - name: Set swappiness
   ansible.posix.sysctl:
@@ -107,15 +140,15 @@ Inventory groups come from `../hosts.ini`:
 - **Defense in depth:** When no swap is active, `vm.swappiness` has no swap device to write to—it acts as a safety net in case swap or `zram` is ever re-enabled later (for example, by a package, image, or manual troubleshooting).
 - **Why `1` instead of `0`:** `vm.swappiness` controls how aggressively the kernel prefers swapping anonymous memory vs. dropping filesystem page cache (range `0–200`, Ubuntu default `60`). Setting it to `1` tells the kernel to avoid swapping as much as possible and reclaim file cache first, while still allowing emergency swapping if swap is ever present—avoiding subtle OOM/reclaim quirks that `0` can trigger on some Linux kernel versions.
 
-### Task 5 — Reboot if cmdline changed
+### Task 7 — Reboot if boot config changed
 ```yaml
-- name: Reboot nodes to apply cgroups
+- name: Reboot nodes to apply boot config changes
   ansible.builtin.reboot:
     reboot_timeout: 300
-  when: cg.changed
+  when: cg.changed or gpu_cfg.changed
 ```
-- `reboot` module reboots the node and waits for SSH to come back (up to 5 minutes).
-- `when: cg.changed` → only reboots nodes where `/boot/firmware/cmdline.txt` was actually modified.
+- `reboot` module reboots the node and waits for SSH to come back (up to 5 minutes), one Pi at a time (`serial: 1`).
+- `when: cg.changed or gpu_cfg.changed` → only reboots nodes where `cmdline.txt` or `config.txt` (`gpu_mem=16`) was actually modified.
 
 ---
 
@@ -132,10 +165,32 @@ This playbook is structured as **three sequential plays**:
   hosts: k3s_master       # only pi-10.lan
   become: true
 ```
-- **Why `pi-10.lan` as master:** The single K3s master is your cluster's single point of failure and runs a steady 24/7 baseline load (~350–500 MB RAM plus continuous CPU/uSD I/O). Putting it on the coolest node in the rack (`pi-10.lan`) gives the control plane the most thermal headroom.
-- **Note on scheduling:** Unlike `kubeadm`, K3s does not taint the server node by default, so workloads can also land on `pi-10.lan` unless you explicitly add a `NoSchedule` or `PreferNoSchedule` taint.
+- **Why `pi-10.lan` as master:** The single K3s master is your cluster's single point of failure and runs a steady 24/7 baseline load. Putting it on the coolest node in the rack (`pi-10.lan`) gives the control plane the most thermal headroom.
 
-#### Task 1.1 — Install K3s server
+#### Tasks 1.1 & 1.2 — Write lean `/etc/rancher/k3s/config.yaml` for 1 GB Pi 3B
+```yaml
+- name: Write lean K3s server config for 1GB Pi 3B
+  ansible.builtin.copy:
+    dest: /etc/rancher/k3s/config.yaml
+    mode: "0644"
+    content: |
+      disable:
+        - traefik
+        - servicelb
+        - metrics-server
+      node-taint:
+        - "node-role.kubernetes.io/control-plane=true:NoSchedule"
+      kubelet-arg:
+        - "system-reserved=memory=150Mi"
+        - "kube-reserved=memory=250Mi"
+        - "eviction-hard=memory.available<150Mi,nodefs.available<10%"
+```
+**Why these settings are critical on a 1 GB Pi 3B:**
+- **`disable: [traefik, servicelb, metrics-server]`**: Default K3s spawns two heavy `helm-install-traefik` jobs, Traefik, ServiceLB, and `metrics-server` immediately on first boot—spiking RAM by **~250–350 MB** and freezing a 1 GB Pi 3B. Disabling them keeps `pi-10.lan` lean (~350–450 MB total RAM), and you can deploy a lightweight ingress on a worker later if needed.
+- **`node-taint: node-role.kubernetes.io/control-plane=true:NoSchedule`**: Keeps application pods (and system pods like CoreDNS and `local-path-provisioner`) off `pi-10.lan` so they schedule onto `pi-01`–`pi-09` instead, reserving `pi-10.lan`'s 1 GB RAM strictly for the control plane.
+- **`system-reserved` / `kube-reserved` / `eviction-hard`**: Reserves memory for Ubuntu/SSH and K3s and forces kubelet to evict pods if free memory drops below 150 MiB—preventing OOM lockups.
+
+#### Task 1.3 — Install K3s server
 ```yaml
 - name: Install K3s server
   ansible.builtin.shell: |
@@ -146,13 +201,13 @@ This playbook is structured as **three sequential plays**:
     creates: /usr/local/bin/k3s
   register: k3s_server_install
 ```
-- Downloads and runs the official K3s installer, which sets up and starts `k3s.service` as a systemd unit.
+- Downloads and runs the official K3s installer, which sets up and starts `k3s.service` reading `/etc/rancher/k3s/config.yaml`.
 - `creates: /usr/local/bin/k3s` → skips the task if K3s is already installed (idempotency guard).
 - `register: k3s_server_install` records whether this was a fresh install so we only pause on first boot.
 
-**What this installs on the master:** A single lightweight binary providing the full Kubernetes control plane (`kube-apiserver`, `kube-controller-manager`, `kube-scheduler`), an embedded SQLite datastore (instead of heavier etcd), `containerd`, Flannel CNI networking, CoreDNS, Traefik ingress, and `metrics-server`, listening on TCP port `6443`.
+**What this installs on the master:** A single lightweight binary providing the Kubernetes control plane (`kube-apiserver`, `kube-controller-manager`, `kube-scheduler`), embedded SQLite datastore, `containerd`, and Flannel CNI, listening on TCP port `6443` (with CoreDNS and `local-path-provisioner` scheduling onto the worker nodes once Play 2 joins them).
 
-#### Task 1.2 — Wait for node-token
+#### Task 1.4 — Wait for node-token
 ```yaml
 - name: Wait for node-token
   ansible.builtin.wait_for:
@@ -163,7 +218,7 @@ This playbook is structured as **three sequential plays**:
 
 **Why:** On a Pi 3B, first-time K3s startup (generating TLS certificates, initializing the datastore, and writing the join token) takes a little time after the installer exits. Waiting avoids a race condition in the next task.
 
-#### Task 1.3 — Let K3s server settle after first boot
+#### Task 1.5 — Let K3s server settle after first boot
 ```yaml
 - name: Let K3s server settle after first boot
   ansible.builtin.pause:
@@ -172,9 +227,9 @@ This playbook is structured as **three sequential plays**:
 ```
 - Waits 30 seconds locally on the control machine after a fresh master install (skipped on re-runs).
 
-**Why:** On a 1 GB Pi 3B, K3s server spikes CPU and uSD I/O right after first boot while launching CoreDNS, Traefik, and `metrics-server`. A short pause (combined with `ansible_timeout=60` in `../hosts.ini`) prevents subsequent `sudo` tasks from timing out under that initial load.
+**Why:** Gives `pi-10.lan` breathing room after initial K3s startup (combined with `ansible_timeout=60` in `../hosts.ini`) so subsequent `sudo` tasks don't time out under load.
 
-#### Task 1.4 — Read node token
+#### Task 1.6 — Read node token
 ```yaml
 - name: Read node token
   ansible.builtin.slurp:
@@ -185,7 +240,7 @@ This playbook is structured as **three sequential plays**:
 
 **Why:** Using `slurp` keeps the join secret in Ansible memory rather than writing a temporary file to disk on your workstation.
 
-#### Task 1.5 — Expose token as fact
+#### Task 1.7 — Expose token as fact
 ```yaml
 - name: Expose token as fact
   ansible.builtin.set_fact:
@@ -212,7 +267,21 @@ This playbook is structured as **three sequential plays**:
 
 **Why:** This dynamically wires the workers to whichever node is listed under `[k3s_master]` in `../hosts.ini`—no hardcoded master hostname or manually copy-pasted tokens.
 
-#### Task 2.1 — Install K3s agent
+#### Tasks 2.1 & 2.2 — Write lean agent `/etc/rancher/k3s/config.yaml`
+```yaml
+- name: Write lean K3s agent config for 1GB Pi 3B
+  ansible.builtin.copy:
+    dest: /etc/rancher/k3s/config.yaml
+    mode: "0644"
+    content: |
+      kubelet-arg:
+        - "system-reserved=memory=150Mi"
+        - "kube-reserved=memory=150Mi"
+        - "eviction-hard=memory.available<150Mi,nodefs.available<10%"
+```
+- Reserves 150 MiB for Ubuntu/SSH and 150 MiB for `k3s-agent`, and tells kubelet to evict runaway pods before available RAM drops below 150 MiB so workers don't lock up SSH either.
+
+#### Task 2.3 — Install K3s agent
 ```yaml
 - name: Install K3s agent
   ansible.builtin.shell: |
@@ -305,7 +374,7 @@ ansible pis -i hosts.ini -m ping
 ```bash
 ansible-playbook -i hosts.ini k3s/pre-k3s-hardening.yml
 ```
-Any nodes whose `/boot/firmware/cmdline.txt` needed the memory cgroup flags will automatically reboot, and Ansible will wait (up to 5 minutes) for SSH to come back before finishing. Re-running this playbook later is safe and will skip rebooting nodes that already have the flags.
+Any nodes whose boot config (`cmdline.txt` or `config.txt` for `gpu_mem=16`) was updated will automatically reboot **one at a time** (`serial: 1`), and Ansible will wait (up to 5 minutes per node) for SSH to come back before moving to the next Pi. Re-running this playbook later is safe and skips rebooting nodes already configured.
 
 ### 3. Install K3s across the cluster
 ```bash

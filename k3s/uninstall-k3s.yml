@@ -1,0 +1,276 @@
+---
+- name: Confirm destructive Phase 2 (K3s) uninstall
+  hosts: all
+  connection: local
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    confirm_uninstall: false
+    undo_hardening: true
+  tasks:
+    - name: Prompt for confirmation before uninstalling K3s
+      ansible.builtin.pause:
+        prompt: |
+          WARNING: This will PERMANENTLY DESTROY the K3s cluster (all pods, datastore, local PVs)
+          and roll back Phase 2 changes (undo_hardening={{ undo_hardening | bool }}).
+          Phase 1 setup (SSH keys, passwordless sudo, hostnames, myupdate.sh, base packages) is preserved.
+          Type 'yes' to continue (or press Enter / Ctrl+C then 'a' to abort)
+      run_once: true
+      register: uninstall_prompt
+      when: not (confirm_uninstall | bool)
+
+    - name: Record confirmation decision on target hosts
+      ansible.builtin.set_fact:
+        uninstall_confirmed: "{{ (confirm_uninstall | bool) or ((uninstall_prompt.user_input | default('') | trim | lower) == 'yes') }}"
+
+    - name: Abort playbook unless explicitly confirmed
+      ansible.builtin.assert:
+        that:
+          - "uninstall_confirmed | bool"
+        fail_msg: "Uninstall aborted. Re-run and type 'yes' (or pass -e confirm_uninstall=true)."
+        quiet: true
+
+- name: Uninstall K3s agents on workers
+  hosts: k3s_workers
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Abort play unless uninstall was confirmed
+      ansible.builtin.meta: end_play
+      when: not ((confirm_uninstall | default(false) | bool) or (uninstall_confirmed | default(false) | bool))
+
+    - name: Check if k3s-agent-uninstall.sh is present
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s-agent-uninstall.sh
+      register: agent_uninstall_script
+
+    - name: Run official K3s agent uninstall script
+      ansible.builtin.command: /usr/local/bin/k3s-agent-uninstall.sh
+      when: agent_uninstall_script.stat.exists
+      register: k3s_agent_uninstall
+      changed_when: true
+
+    - name: Record whether K3s was uninstalled on worker
+      ansible.builtin.set_fact:
+        k3s_was_uninstalled: "{{ k3s_agent_uninstall.changed | default(false) | bool }}"
+
+    - name: Remove any leftover K3s, node auth, and CNI directories on worker
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/rancher/k3s
+        - /etc/rancher/node
+        - /var/lib/rancher/k3s
+        - /var/lib/kubelet
+        - /etc/cni/net.d
+        - /var/lib/cni
+        - /run/flannel
+
+- name: Uninstall K3s server and roll back zram on master
+  hosts: k3s_master
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Abort play unless uninstall was confirmed
+      ansible.builtin.meta: end_play
+      when: not ((confirm_uninstall | default(false) | bool) or (uninstall_confirmed | default(false) | bool))
+
+    - name: Check if k3s-uninstall.sh is present
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s-uninstall.sh
+      register: server_uninstall_script
+
+    - name: Run official K3s server uninstall script (before disabling zram)
+      ansible.builtin.command: /usr/local/bin/k3s-uninstall.sh
+      when: server_uninstall_script.stat.exists
+      register: k3s_server_uninstall
+      changed_when: true
+
+    - name: Record whether K3s was uninstalled on master
+      ansible.builtin.set_fact:
+        k3s_was_uninstalled: "{{ (k3s_was_uninstalled | default(false) | bool) or (k3s_server_uninstall.changed | default(false) | bool) }}"
+
+    - name: Remove any leftover K3s, node auth, and temporary infra directories on master
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/rancher/k3s
+        - /etc/rancher/node
+        - /var/lib/rancher/k3s
+        - /var/lib/kubelet
+        - /tmp/k3s-infra
+
+    - name: Deactivate, reset, and unload zram0 swap on control plane (if active)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        changed=0
+        if systemctl is-active --quiet dev-zram0.swap 2>/dev/null; then
+          systemctl stop dev-zram0.swap
+          changed=1
+        fi
+        if systemctl is-active --quiet systemd-zram-setup@zram0.service 2>/dev/null; then
+          systemctl stop systemd-zram-setup@zram0.service
+          changed=1
+        fi
+        if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
+          swapoff /dev/zram0
+          changed=1
+        fi
+        if [ -b /dev/zram0 ] && command -v zramctl >/dev/null 2>&1; then
+          zramctl --reset /dev/zram0 2>/dev/null || true
+        fi
+        if [ -d /sys/module/zram ]; then
+          modprobe -r zram 2>/dev/null || true
+        fi
+        if [ "$changed" -eq 1 ]; then
+          echo "CHANGED"
+        fi
+      args:
+        executable: /bin/bash
+      register: zram_stop
+      changed_when: "'CHANGED' in zram_stop.stdout"
+
+    - name: Remove /etc/systemd/zram-generator.conf on control plane
+      ansible.builtin.file:
+        path: /etc/systemd/zram-generator.conf
+        state: absent
+      register: zram_conf_rm
+
+    - name: Remove systemd-zram-generator package on control plane
+      ansible.builtin.apt:
+        name: systemd-zram-generator
+        state: absent
+        purge: true
+        lock_timeout: 120
+      register: zram_pkg_rm
+
+    - name: Reload systemd daemon after zram removal
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: zram_stop.changed or zram_conf_rm.changed or zram_pkg_rm.changed
+
+    - name: Check if /etc/sysctl.conf exists on control plane
+      ansible.builtin.stat:
+        path: /etc/sysctl.conf
+      register: master_sysctl_conf
+
+    - name: Remove zram sysctl entries from /etc/sysctl.conf on control plane
+      ansible.posix.sysctl:
+        name: "{{ item.name }}"
+        state: absent
+        reload: true
+      loop:
+        - { name: "vm.swappiness", default_val: "60" }
+        - { name: "vm.page-cluster", default_val: "3" }
+      when: master_sysctl_conf.stat.exists
+      register: master_sysctl_rm
+
+    - name: Reset live zram sysctl values to Ubuntu defaults on control plane
+      ansible.builtin.command: "sysctl -w {{ item.item.name }}={{ item.item.default_val }}"
+      loop: "{{ master_sysctl_rm.results | default([]) }}"
+      when: item.changed | default(false)
+      changed_when: true
+
+- name: Remove fetched kubeconfig on control machine
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Abort play unless uninstall was confirmed
+      ansible.builtin.meta: end_play
+      when: not ((confirm_uninstall | default(false) | bool) or ((groups['all'] | map('extract', hostvars) | selectattr('uninstall_confirmed', 'defined') | map(attribute='uninstall_confirmed') | map('bool') | select('equalto', true) | list | length) > 0))
+
+    - name: Remove local k3s/k3s.yaml (leaves ~/.kube/config untouched)
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/k3s.yaml"
+        state: absent
+
+- name: Roll back pre-K3s hardening on Pi 3B nodes
+  hosts: pis
+  gather_facts: false
+  become: true
+  vars:
+    undo_hardening: true
+  tasks:
+    - name: Abort play unless uninstall was confirmed
+      ansible.builtin.meta: end_play
+      when: not ((confirm_uninstall | default(false) | bool) or (uninstall_confirmed | default(false) | bool))
+
+    - name: Check if /boot/firmware/config.txt exists
+      ansible.builtin.stat:
+        path: /boot/firmware/config.txt
+      register: boot_config
+      when: undo_hardening | bool
+
+    - name: Remove Ansible-managed gpu_mem=16 block from /boot/firmware/config.txt
+      ansible.builtin.blockinfile:
+        path: /boot/firmware/config.txt
+        marker: "# {mark} ANSIBLE MANAGED K3S GPU MEM"
+        state: absent
+        create: false
+      when: (undo_hardening | bool) and (boot_config.stat.exists | default(false))
+      register: gpu_cfg
+
+    - name: Remove K3s systemd-journald log cap drop-in
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d/k3s-pi.conf
+        state: absent
+      when: undo_hardening | bool
+      register: journald_rm
+
+    - name: Restart systemd-journald when log cap drop-in is removed
+      ansible.builtin.systemd:
+        name: systemd-journald
+        state: restarted
+      when: (undo_hardening | bool) and (journald_rm.changed | default(false))
+
+    - name: Check if /etc/sysctl.conf exists
+      ansible.builtin.stat:
+        path: /etc/sysctl.conf
+      register: node_sysctl_conf
+      when: undo_hardening | bool
+
+    - name: Remove vm.swappiness entry from /etc/sysctl.conf
+      ansible.posix.sysctl:
+        name: vm.swappiness
+        state: absent
+        reload: true
+      when: (undo_hardening | bool) and (node_sysctl_conf.stat.exists | default(false))
+      register: node_sysctl_rm
+
+    - name: Reset live vm.swappiness to Ubuntu default (60)
+      ansible.builtin.command: sysctl -w vm.swappiness=60
+      when: (undo_hardening | bool) and (node_sysctl_rm.changed | default(false))
+      changed_when: true
+
+    - name: Detect installed Docker and system containerd systemd units
+      ansible.builtin.shell: |
+        set -euo pipefail
+        for unit in containerd.service docker.socket docker.service; do
+          if systemctl cat "$unit" >/dev/null 2>&1; then
+            echo "$unit"
+          fi
+        done
+      args:
+        executable: /bin/bash
+      when: undo_hardening | bool
+      register: installed_docker_units
+      changed_when: false
+
+    - name: Re-enable and start Docker and system containerd (if installed)
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop: "{{ installed_docker_units.stdout_lines | default([]) }}"
+      when: undo_hardening | bool
+
+    - name: Reboot nodes to apply boot config rollback or clear K3s kernel state (staggered 1 min apart)
+      ansible.builtin.reboot:
+        pre_reboot_delay: "{{ ansible_play_hosts.index(inventory_hostname) * 60 }}"
+        reboot_timeout: "{{ ansible_play_hosts.index(inventory_hostname) * 60 + 600 }}"
+      when: (gpu_cfg.changed | default(false)) or (k3s_was_uninstalled | default(false) | bool)

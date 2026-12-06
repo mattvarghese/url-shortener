@@ -1,10 +1,11 @@
 # K3s Setup — Detailed Walkthrough
 
 ## Overview
-This directory contains three Ansible playbooks and an `infra/` manifests folder:
+This directory contains four Ansible playbooks and an `infra/` manifests folder:
 - `pre-k3s-hardening.yml` — prepares every Pi 3B node before K3s is installed.
 - `install-k3s.yml` — installs the lean K3s control plane on one master and version-pinned agents on the rest.
 - `setup-infra.yml` — labels/taints the dedicated infra node and deploys Traefik v3.8 + Kustomized `metrics-server` v0.8.1 from `infra/`.
+- `uninstall-k3s.yml` — idempotent Phase 2 undo playbook that cleanly removes K3s, `zram`, `k3s/k3s.yaml`, and (by default) pre-K3s hardening to roll the cluster back to the end of Phase 1.
 
 Inventory groups come from `../hosts.ini`:
 - `[pis]` — all 10 nodes
@@ -20,6 +21,7 @@ Inventory groups come from `../hosts.ini`:
 ```yaml
 - name: Pre-K3s hardening for Pi 3B nodes
   hosts: pis          # runs on all nodes in parallel (up to forks in ../ansible.cfg)
+  gather_facts: false
   become: true        # use sudo
 ```
 
@@ -244,13 +246,14 @@ Inventory groups come from `../hosts.ini`:
 
 This playbook is structured as **three sequential plays**:
 1. **Play 1 (Master)** — configures `zram` on `pi-10.lan`, installs the headless K3s control plane, waits for `/readyz`, detects the master's exact K3s version, and reads the join token into Ansible memory (`no_log: true`).
-2. **Play 2 (Workers)** — installs K3s agents on the remaining nodes in parallel batches of 3 (`serial: 3`), pinned to the master's exact K3s version and pre-labeling/tainting `[k3s_infra]` at join time.
+2. **Play 2 (Workers)** — installs K3s agents on the remaining nodes in parallel batches of 3 (`serial: 3`), pinned to the master's exact K3s version and pre-tainting `[k3s_infra]` at join time (labeled by `setup-infra.yml`).
 3. **Play 3 (Kubeconfig)** — fetches the admin `kubeconfig` to `k3s/k3s.yaml`, restricts permissions to `0600`, and rewrites its server address to the master's LAN endpoint.
 
 ### Play 1 — Master install
 ```yaml
 - name: Install K3s server on master
   hosts: k3s_master       # only pi-10.lan
+  gather_facts: false
   become: true
   vars:
     k3s_channel: "stable"
@@ -268,14 +271,15 @@ This playbook is structured as **three sequential plays**:
     state: present
     update_cache: true
     cache_valid_time: 3600
+    lock_timeout: 120
 
-- name: Configure zram0 (50% RAM compressed swap) on control plane
+- name: Configure zram0 (100% RAM compressed swap) on control plane
   ansible.builtin.copy:
     dest: /etc/systemd/zram-generator.conf
     mode: "0644"
     content: |
       [zram0]
-      zram-size = ram / 2
+      zram-size = ram
       compression-algorithm = zstd
       swap-priority = 100
   register: zram_cfg
@@ -309,7 +313,7 @@ This playbook is structured as **three sequential plays**:
     state: "{{ 'restarted' if zram_cfg.changed else 'started' }}"
     daemon_reload: true
 ```
-- **Why:** Unlike disk swap, `zram` compresses cold pages **in RAM** (`zstd`) with **zero microSD writes**. Because `pi-10.lan` runs `disable-agent: true` (no `kubelet`), `zram` works with zero Kubernetes conflict and prevents control-plane memory bursts from ever locking up SSH. Setting `vm.swappiness=100` lets Linux proactively compress idle anonymous pages into zram before memory pressure spikes, and `vm.page-cluster=0` disables swap read-ahead (unnecessary for random-access RAM-backed zram). Explicitly loading `modprobe zram && udevadm settle` before starting `dev-zram0.swap` prevents a 90-second systemd device timeout on a live Pi that has not rebooted yet, and restarting `dev-zram0.swap` when `zram_cfg.changed` ensures config edits apply immediately.
+- **Why:** Unlike disk swap, `zram` compresses cold pages **in RAM** (`zstd`) with **zero microSD writes**. Because `pi-10.lan` runs `disable-agent: true` (no `kubelet`), `zram` works with zero Kubernetes conflict and prevents control-plane memory bursts from ever locking up SSH. Setting `zram-size = ram` (~943 MiB virtual swap; with live `zstd` achieving ~5–6.7× compression on K3s memory, even a full `zram0` uses only ~140–190 MiB physical RAM) eliminates brief OOM kills during `k3s` restarts and Go GC spikes. Setting `vm.swappiness=100` lets Linux proactively compress idle anonymous pages into zram before memory pressure spikes, and `vm.page-cluster=0` disables swap read-ahead (unnecessary for random-access RAM-backed zram). Explicitly loading `modprobe zram && udevadm settle` before starting `dev-zram0.swap` prevents a 90-second systemd device timeout on a live Pi that has not rebooted yet, and restarting `dev-zram0.swap` when `zram_cfg.changed` ensures config edits apply immediately.
 
 #### Tasks 1.6–1.7 — Write lean control-plane-only `/etc/rancher/k3s/config.yaml`
 ```yaml
@@ -382,12 +386,12 @@ This playbook is structured as **three sequential plays**:
 - name: Wait for K3s API server to report ready
   ansible.builtin.command: k3s kubectl get --raw=/readyz
   register: api_ready
-  retries: 24
+  retries: 48
   delay: 5
   until: api_ready.rc == 0 and (api_ready.stdout | trim) == 'ok'
   changed_when: false
 ```
-- Waits until `node-token` exists and `kube-apiserver`'s `/readyz` endpoint returns `ok` (polling every 5s for up to 120s instead of a fixed sleep).
+- Waits until `node-token` exists and `kube-apiserver`'s `/readyz` endpoint returns `ok` (polling every 5s for up to 240s instead of a fixed sleep, exiting immediately on first `ok`).
 
 #### Tasks 1.13–1.16 — Detect exact master K3s version and read join token securely
 ```yaml
@@ -422,6 +426,7 @@ This playbook is structured as **three sequential plays**:
 - name: Install K3s agents on workers
   hosts: k3s_workers
   serial: 3
+  gather_facts: false
   become: true
   vars:
     k3s_master_addr: "{{ hostvars[groups['k3s_master'][0]]['k3s_master_endpoint'] }}"
@@ -496,7 +501,10 @@ This playbook is structured as **three sequential plays**:
 ```yaml
 - name: Fetch kubeconfig to control machine
   hosts: k3s_master
+  gather_facts: false
   become: true
+  vars:
+    k3s_master_addr: "{{ hostvars[inventory_hostname]['ansible_host'] | default(inventory_hostname) }}"
   tasks:
     - name: Copy kubeconfig to control machine
       ansible.builtin.fetch:
@@ -515,12 +523,12 @@ This playbook is structured as **three sequential plays**:
       ansible.builtin.replace:
         path: "{{ playbook_dir }}/k3s.yaml"
         regexp: 'https://127\.0\.0\.1:6443'
-        replace: "https://{{ ansible_host | default(inventory_hostname) }}:6443"
+        replace: "https://{{ k3s_master_addr }}:6443"
         mode: "0600"
       delegate_to: localhost
       become: false
 ```
-- Fetches `/etc/rancher/k3s/k3s.yaml` to `k3s/k3s.yaml` (ignored by `.gitignore`), immediately locks down permissions to `0600` (owner read/write only, preventing `kubectl`/Helm permission warnings), and rewrites `127.0.0.1:6443` to the master's LAN endpoint (`ansible_host | default(inventory_hostname)`).
+- Fetches `/etc/rancher/k3s/k3s.yaml` to `k3s/k3s.yaml` (ignored by `.gitignore`), immediately locks down permissions to `0600` (owner read/write only, preventing `kubectl`/Helm permission warnings), and rewrites `127.0.0.1:6443` to the master's LAN endpoint (`k3s_master_addr`, looked up via `hostvars[inventory_hostname]` so `delegate_to: localhost` cannot shadow `ansible_host` with `localhost`).
 
 ---
 
@@ -541,11 +549,54 @@ Keeps cluster infrastructure (Ingress + metrics) off the 1 GB master (`pi-10.lan
   - Cap memory at `120Mi`.
 
 ### What `setup-infra.yml` does
-1. **Play 1 (`hosts: k3s_infra`)**: Gathers the real Kubernetes node name (`ansible_hostname | lower`, e.g., `pi-09`) dynamically from `[k3s_infra]` in `../hosts.ini`.
-2. **Play 2 (`hosts: k3s_master`)**:
-   - Waits until `pi-09` is registered in K3s.
+1. **Play 1 (`hosts: k3s_infra`, `gather_facts: true`)**: Gathers the real Kubernetes node name (`ansible_facts['hostname'] | lower`, e.g., `pi-09`) dynamically from `[k3s_infra]` in `../hosts.ini`.
+2. **Play 2 (`hosts: k3s_master`, `gather_facts: false`)**:
+   - Waits up to 180s (`retries: 18`, `delay: 10`) until `pi-09` is registered in K3s.
    - Idempotently ensures `pi-09` has label `node-role.kubernetes.io/infra=true` and taint `node-role.kubernetes.io/infra=true:NoSchedule` (`--overwrite`).
-   - Copies `k3s/infra/` to `/tmp/k3s-infra` on `pi-10.lan`, downloads upstream `metrics-server` `v0.8.1` `components.yaml` into `/tmp/k3s-infra/metrics-server/components.yaml`, applies `traefik.yaml` (`kubectl apply -f`), applies Kustomized `metrics-server` (`kubectl apply -k`), waits for both rollouts to finish, and always cleans up `/tmp/k3s-infra` (via `block`/`always`).
+   - Copies `k3s/infra/` to `/tmp/k3s-infra` on `pi-10.lan`, downloads upstream `metrics-server` `v0.8.1` `components.yaml` into `/tmp/k3s-infra/metrics-server/components.yaml`, applies `traefik.yaml` (`kubectl apply -f`), applies Kustomized `metrics-server` (`kubectl apply -k`), waits up to `420s` per Deployment for cold Pi 3B uSD image pulls and rollouts to finish, and always cleans up `/tmp/k3s-infra` (via `block`/`always`).
+
+---
+
+## `uninstall-k3s.yml` (Phase 2 Undo / Clean Reset)
+
+Cleanly and idempotently rolls back **Phase 2 (`k3s/`)** to the end of **Phase 1 (`pi-cluster/`)**, whether you want to decommission K3s or start a completely fresh end-to-end Phase 2 reinstall. Safe to run on a running cluster, a partially installed cluster, or already-clean nodes.
+
+### What `uninstall-k3s.yml` does (5 sequential plays)
+1. **Play 1 (`hosts: all`, `connection: local`, `any_errors_fatal: true`) — Fail-closed safety confirmation:**
+   - Prompts once locally (`run_once: true`) to type `yes` before destroying the cluster (or skip interactively with `-e confirm_uninstall=true`), then asserts confirmation across all target hosts (and Plays 2–5 also fail-closed via `meta: end_play` if unconfirmed) so aborting or running with `--limit` never touches a single Pi.
+2. **Play 2 (`hosts: k3s_workers`) — Uninstall K3s agents first:**
+   - Runs `/usr/local/bin/k3s-agent-uninstall.sh` if present and cleans up any leftover K3s, node-auth, and CNI directories (`/etc/rancher/k3s`, `/etc/rancher/node`, `/var/lib/rancher/k3s`, `/var/lib/kubelet`, `/etc/cni/net.d`, `/var/lib/cni`, `/run/flannel`).
+3. **Play 3 (`hosts: k3s_master`) — Uninstall K3s server, then remove `zram`:**
+   - Runs `/usr/local/bin/k3s-uninstall.sh` if present **before** stopping `zram0` (so freeing K3s's RAM prevents an OOM spike on the 1 GB master when swap is turned off), then cleans up `/etc/rancher/k3s`, `/etc/rancher/node`, `/var/lib/rancher/k3s`, `/var/lib/kubelet`, and `/tmp/k3s-infra`.
+   - Stops `dev-zram0.swap` / `systemd-zram-setup@zram0.service`, runs `swapoff /dev/zram0` + `zramctl --reset /dev/zram0` + `modprobe -r zram` if active, removes `/etc/systemd/zram-generator.conf`, purges `systemd-zram-generator` (`lock_timeout: 120`), reloads systemd, removes `vm.swappiness` & `vm.page-cluster` from `/etc/sysctl.conf` (if present), and resets their live kernel values to Ubuntu defaults (`60` and `3`).
+4. **Play 4 (`hosts: localhost`) — Remove repo-local fetched kubeconfig:**
+   - Deletes `k3s/k3s.yaml` ONLY.
+   - **Important:** This playbook intentionally **never** modifies or deletes `~/.kube/config` (in case you manage other Kubernetes clusters there). If you previously ran `mv k3s/k3s.yaml ~/.kube/config`, remove it manually on your workstation after uninstalling:
+     ```bash
+     rm -f ~/.kube/config
+     ```
+5. **Play 5 (`hosts: pis`, controlled by `undo_hardening: true`) — Roll back pre-K3s hardening & staggered reboot:**
+   - When `undo_hardening=true` (default): removes the `# BEGIN/END ANSIBLE MANAGED K3S GPU MEM` block from `/boot/firmware/config.txt`, deletes `/etc/systemd/journald.conf.d/k3s-pi.conf` (restarting `systemd-journald` if changed), removes `vm.swappiness` from `/etc/sysctl.conf` (if present) and resets live `vm.swappiness=60`, and re-enables/starts `containerd.service`, `docker.socket`, and `docker.service` (only for units that are installed).
+   - Runs a staggered 1-minute reboot (`pre_reboot_delay: index * 60`, `reboot_timeout: index * 60 + 600`) **only** on nodes where `gpu_mem=16` was removed or K3s was uninstalled (note: nodes where K3s was uninstalled still reboot even with `-e undo_hardening=false` to clear residual kernel networking state, while repeat idempotent runs trigger zero reboots).
+
+### What is intentionally preserved
+- **All of Phase 1 (`pi-cluster/`):** SSH keys, `ubuntu` passwordless sudo, hostnames, `/usr/local/bin/myupdate.sh`, snap purge, and base packages (`btop`, `iotop`, `lm-sensors`, `docker.io`, etc.).
+- **`cmdline.txt` cgroup tokens & `linux-modules-extra-*`:** On Ubuntu 26.04, `pre-k3s-hardening.yml` does not modify `cmdline.txt` or install `linux-modules-extra-*`; on older OSes, leaving them intact avoids needless boot/driver risk.
+- **No disk swap in `/etc/fstab`:** Ubuntu Server for Pi ships with no disk swap in `/etc/fstab` by default, and keeping disk swap off protects microSD card endurance.
+- **`~/.kube/config`:** Left untouched—remove manually if you moved `k3s/k3s.yaml` there.
+
+### How to run `uninstall-k3s.yml`
+From the repository root:
+```bash
+# Full Phase 2 rollback (interactive 'yes' confirmation, undoes K3s + zram + pre-K3s hardening)
+ansible-playbook k3s/uninstall-k3s.yml
+
+# Keep pre-K3s hardening in place (e.g., if you plan to re-run k3s/install-k3s.yml right away)
+ansible-playbook k3s/uninstall-k3s.yml -e undo_hardening=false
+
+# Non-interactive confirmation (e.g., scripted reset)
+ansible-playbook k3s/uninstall-k3s.yml -e confirm_uninstall=true
+```
 
 ---
 
@@ -554,7 +605,7 @@ Keeps cluster infrastructure (Ingress + metrics) off the 1 GB master (`pi-10.lan
 One-time setup on your workstation (e.g., Linux `amd64` laptop) before running the playbooks or connecting with `kubectl`:
 
 ### 1. Install Ansible and `ansible.posix`
-`pre-k3s-hardening.yml` and `install-k3s.yml` use the `ansible.posix.sysctl` module:
+`pre-k3s-hardening.yml`, `install-k3s.yml`, and `uninstall-k3s.yml` use the `ansible.posix.sysctl` module:
 ```bash
 sudo apt update && sudo apt install -y ansible
 ansible-galaxy collection install ansible.posix
@@ -620,21 +671,24 @@ All 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` (with `pi-09` labeled
 
 ## Monitoring & Utilization
 
-### 1. OS-level utilization across all 10 Pis (including headless master `pi-10.lan`)
+### 1. Full cluster health table — all 10 Pis including `pi-10.lan` (recommended)
 
-From the repository root:
+Because `pi-10.lan` runs `disable-agent: true` (no local `kubelet`), `kubectl top nodes` only covers the 9 worker nodes (`pi-01`–`pi-09`). Use `pi-cluster/status.sh` from the repository root for a single-command, zero-sudo, zero-overhead view of **every** node in `hosts.ini` (K3s service state, 1m load, RAM used/total/avail, swap or live `zram` `DATA->COMPR`, CPU temp, and root `/` disk usage):
+
+```bash
+./pi-cluster/status.sh
+```
+
+For deeper ad-hoc OS checks across all nodes:
 
 ```bash
 # Full memory and swap (including zram0 on pi-10.lan)
 ./pi-cluster/broadcast.sh free -h
 
-# Compact RAM + load average + CPU temperature summary across all 10 Pis
-ansible pis -m shell -a "free -m | awk '/^Mem:/ {printf \"RAM: %d/%dMi (avail %dMi)  \", \$3, \$2, \$7}'; awk '{printf \"Load: %s %s %s  \", \$1, \$2, \$3}' /proc/loadavg; awk '{printf \"Temp: %.1fC\n\", \$1/1000}' /sys/class/thermal/thermal_zone0/temp"
-
 # Root microSD disk usage across all 10 Pis
 ./pi-cluster/broadcast.sh df -h /
 
-# zram compression ratio and usage on the control plane (pi-10.lan)
+# Detailed zram compression ratio and usage on the control plane (pi-10.lan)
 ssh ubuntu@pi-10.lan "free -h && echo '' && zramctl"
 ```
 
@@ -653,7 +707,7 @@ kubectl top pods -A --sort-by=memory
 kubectl get pods -A -o wide
 ```
 
-*(Note: `kubectl top nodes` only covers worker nodes running `kubelet` (`pi-01`–`pi-09`). Because `pi-10.lan` runs with `disable-agent: true`, use the OS-level commands above to monitor the control plane.)*
+*(Note: `kubectl top nodes` only covers worker nodes running `kubelet` (`pi-01`–`pi-09`); use `./pi-cluster/status.sh` above to monitor `pi-10.lan` alongside all workers. If you later deploy Prometheus/Grafana, you can also run `prometheus-node-exporter` as a lightweight systemd service on `pi-10.lan` and scrape `pi-10.lan:9100` directly.)*
 
 ---
 
@@ -677,5 +731,5 @@ If `pi-10.lan` ever becomes completely unresponsive to SSH due to a memory spike
    ansible-playbook k3s/install-k3s.yml
    ```
    - Keeping the existing install (instead of running `k3s-uninstall.sh`) preserves `pi-10`'s `node-token` so any workers that already joined reconnect automatically.
-   - If you ever *do* want a completely fresh reinstall from scratch, run `sudo /usr/local/bin/k3s-uninstall.sh` on `pi-10.lan` (and `sudo /usr/local/bin/k3s-agent-uninstall.sh` on any already-joined workers) before re-running `install-k3s.yml`.
+   - If you ever *do* want a completely fresh reinstall from scratch, run `ansible-playbook k3s/uninstall-k3s.yml` (or pass `-e undo_hardening=false` to keep pre-K3s hardening) before re-running Phase 2—and remove `~/.kube/config` manually if you moved `k3s/k3s.yaml` there.
    - If `kubectl get nodes` shows a leftover stale `pi-10 NotReady` entry from before `disable-agent: true` was enabled, remove it with `kubectl delete node pi-10`.

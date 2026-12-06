@@ -1,6 +1,7 @@
 ---
 - name: Install K3s server on master
   hosts: k3s_master
+  gather_facts: false
   become: true
   vars:
     k3s_channel: "stable"
@@ -13,14 +14,15 @@
         state: present
         update_cache: true
         cache_valid_time: 3600
+        lock_timeout: 120
 
-    - name: Configure zram0 (50% RAM compressed swap) on control plane
+    - name: Configure zram0 (100% RAM compressed swap) on control plane
       ansible.builtin.copy:
         dest: /etc/systemd/zram-generator.conf
         mode: "0644"
         content: |
           [zram0]
-          zram-size = ram / 2
+          zram-size = ram
           compression-algorithm = zstd
           swap-priority = 100
       register: zram_cfg
@@ -109,7 +111,7 @@
     - name: Wait for K3s API server to report ready
       ansible.builtin.command: k3s kubectl get --raw=/readyz
       register: api_ready
-      retries: 24
+      retries: 48
       delay: 5
       until: api_ready.rc == 0 and (api_ready.stdout | trim) == 'ok'
       changed_when: false
@@ -138,6 +140,7 @@
 - name: Install K3s agents on workers
   hosts: k3s_workers
   serial: 3
+  gather_facts: false
   become: true
   vars:
     k3s_master_addr: "{{ hostvars[groups['k3s_master'][0]]['k3s_master_endpoint'] }}"
@@ -195,7 +198,10 @@
 
 - name: Fetch kubeconfig to control machine
   hosts: k3s_master
+  gather_facts: false
   become: true
+  vars:
+    k3s_master_addr: "{{ hostvars[inventory_hostname]['ansible_host'] | default(inventory_hostname) }}"
   tasks:
     - name: Copy kubeconfig to control machine
       ansible.builtin.fetch:
@@ -214,7 +220,7 @@
       ansible.builtin.replace:
         path: "{{ playbook_dir }}/k3s.yaml"
         regexp: 'https://127\.0\.0\.1:6443'
-        replace: "https://{{ ansible_host | default(inventory_hostname) }}:6443"
+        replace: "https://{{ k3s_master_addr }}:6443"
         mode: "0600"
       delegate_to: localhost
       become: false

@@ -581,6 +581,7 @@ ansible pis -m shell -a "free -h"
 All cluster utility scripts live in `pi-cluster/` and share `pi-cluster/_inventory.sh` to read `../hosts.ini` automatically (honoring `[all:vars]` `ansible_user`, `ansible_ssh_private_key_file`, and optional per-host `ansible_host=`/`ansible_user=` overrides):
 - `broadcast.sh <cmd>` — run a command in parallel across all Pis via Ansible.
 - `serialcast.sh <cmd>` — run a command serially over SSH with live streaming output.
+- `status.sh` — display a live OS & K3s health table across all Pis (load, RAM, swap/zram, temp, disk, K3s service status).
 - `shutdown.sh [args...]` — broadcast a confirmed `shutdown` across all Pis (defaults to `-h now`, or pass e.g. `-r now`, `-r +1`, `-c`).
 - `restart-staggered.sh [-y] [interval_minutes]` — schedule confirmed staggered reboots (default 5 min apart).
 - `update.sh` / `update-parallel.sh` — run `sudo /usr/local/bin/myupdate.sh` serially or in parallel with per-node logs in a private `/tmp/pi-update-*` directory.

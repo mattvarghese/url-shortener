@@ -6,16 +6,17 @@
 
 - name: Configure infra node and deploy Traefik + metrics-server
   hosts: k3s_master
+  gather_facts: false
   become: true
   vars:
-    infra_node_name: "{{ hostvars[groups['k3s_infra'][0]]['ansible_hostname'] | lower }}"
+    infra_node_name: "{{ hostvars[groups['k3s_infra'][0]]['ansible_facts']['hostname'] | lower }}"
     metrics_server_version: "v0.8.1"
     remote_infra_dir: /tmp/k3s-infra
   tasks:
     - name: Wait until infra node is registered in K3s
       ansible.builtin.command: "k3s kubectl get node {{ infra_node_name }}"
       register: infra_node_check
-      retries: 12
+      retries: 18
       delay: 10
       until: infra_node_check.rc == 0
       changed_when: false
@@ -58,11 +59,11 @@
           changed_when: "'created' in ms_apply.stdout or 'configured' in ms_apply.stdout"
 
         - name: Wait for Traefik rollout on {{ infra_node_name }}
-          ansible.builtin.command: k3s kubectl rollout status deployment/traefik -n traefik --timeout=180s
+          ansible.builtin.command: k3s kubectl rollout status deployment/traefik -n traefik --timeout=420s
           changed_when: false
 
         - name: Wait for metrics-server rollout on {{ infra_node_name }}
-          ansible.builtin.command: k3s kubectl rollout status deployment/metrics-server -n kube-system --timeout=180s
+          ansible.builtin.command: k3s kubectl rollout status deployment/metrics-server -n kube-system --timeout=420s
           changed_when: false
       always:
         - name: Clean up temporary manifests on master

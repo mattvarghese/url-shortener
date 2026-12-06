@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Examples:
 #   ./serialcast.sh sensors
-#   ./serialcast.sh sudo vcgencmd get_throttled
+#   ./serialcast.sh cat /sys/class/thermal/thermal_zone0/temp
+#   ./serialcast.sh sudo vcgencmd get_throttled   # requires raspi-utils
 #   ./serialcast.sh df -h
 #   ./serialcast.sh sudo /usr/local/bin/myupdate.sh
 

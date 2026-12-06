@@ -125,8 +125,8 @@ Wipe out any existing payload snaps discovered in the step above sequentially, m
 # Clear any default application layers first (e.g., lxd if present - there was none)
 sudo snap remove --purge lxd
 
-# Purge the remaining underlying snap runtime components if present - wasn't
-sudo snap remove --purge core22
+# Purge any remaining base snap runtime components listed by `snap list` (e.g., core22 / core24)
+sudo snap remove --purge core24 2>/dev/null || sudo snap remove --purge core22 2>/dev/null || true
 
 # Remove snapd - this was needed
 sudo snap remove --purge snapd
@@ -243,9 +243,10 @@ Before we can safely extract this uSD card and clone it across the remaining 9 c
 Run the following sequence to truncate systemd machine IDs and remove cached D-Bus states so they regenerate uniquely on each hardware node's next boot:
 
 ```bash
-# Truncate the machine-id files (do not delete the files themselves)
+# Truncate /etc/machine-id and ensure /var/lib/dbus/machine-id stays a symlink to it
 sudo truncate -s 0 /etc/machine-id
-sudo truncate -s 0 /var/lib/dbus/machine-id
+sudo rm -f /var/lib/dbus/machine-id
+[ ! -d /var/lib/dbus ] || sudo ln -sf /etc/machine-id /var/lib/dbus/machine-id
 
 ```
 
@@ -309,7 +310,7 @@ Run `dd` with a strict block limit to extract *only* the first 5 GiB space conta
 
 ```bash
 # Unmount any partitions automatically mounted by your OS desktop environment
-sudo umount /dev/sda*
+sudo umount /dev/sda?* 2>/dev/null || true
 
 # Read exactly 5 GiB of data (1280 blocks of 4MiB) to a local raw image file
 sudo dd if=/dev/sda of=pi_cluster_5g_base.img bs=4M count=1280 status=progress && sync
@@ -322,7 +323,7 @@ Eject the master card. For each of your remaining 9 blank 32GB uSD cards, insert
 
 ```bash
 # 1. Unmount default desktop partitions before running
-sudo umount /dev/sda*
+sudo umount /dev/sda?* 2>/dev/null || true
 
 # 2. Stream the tight 5GB footprint directly onto the target card
 sudo dd if=pi_cluster_5g_base.img of=/dev/sda bs=4M status=progress && sync
@@ -603,15 +604,21 @@ done
 `/etc/sudoers.d/90-ubuntu-user` persists across normal reboots on its own (cloud-init only manages `/etc/sudoers.d/90-cloud-init-users` on first boot or if a node's instance-id changes). If you also want cloud-init to enforce passwordless sudo on future re-provisioning, add a drop-in using the valid plural `users:` schema:
 
 ```bash
-./pi-cluster/broadcast.sh "printf 'users:\n  - default\n  - name: ubuntu\n    sudo: [\"ALL=(ALL) NOPASSWD:ALL\"]\n' | sudo tee /etc/cloud/cloud.cfg.d/99-custom-user.cfg >/dev/null"
+./pi-cluster/broadcast.sh "printf '#cloud-config\nusers:\n  - default\n  - name: ubuntu\n    sudo: [\"ALL=(ALL) NOPASSWD:ALL\"]\n' | sudo tee /etc/cloud/cloud.cfg.d/99-custom-user.cfg >/dev/null"
 ```
 
-### Step C: Test with the `shutdown.sh` script
+### Step C: Test with `restart-staggered.sh` or `shutdown.sh`
 
-Now that passwordless SSH and sudo are configured, test the confirmed shutdown script with an immediate reboot (`-r now`; omitting `now` schedules Ubuntu's default `+1` minute delay):
+Now that passwordless SSH and sudo are configured, test a cluster-wide reboot. To avoid a simultaneous 10-Pi DHCP burst on the GL.iNet Opal router, prefer a staggered reboot (1 minute apart):
 
 ```bash
-./pi-cluster/shutdown.sh -r now
+./pi-cluster/restart-staggered.sh 1
+```
+
+Or test `shutdown.sh` directly (passing `-r +1` schedules a reboot in 1 minute with confirmation output; passing `-r now` or default `-h now` triggers an immediate async fire-and-forget shutdown):
+
+```bash
+./pi-cluster/shutdown.sh -r +1
 ```
 
 ## 4. Create `apt upgrade` Utility
@@ -645,6 +652,6 @@ Because `/usr/local/bin` is in the default execution `$PATH` for every user (inc
 
 Once all 10 Pis pass `ansible pis -m ping`, continue to **[`k3s/README.md`](../k3s/README.md)** for the full 1 GB Raspberry Pi 3B K3s setup:
 
-1. **`k3s/pre-k3s-hardening.yml`** — verifies memory cgroups, installs `linux-modules-extra-raspi` (`vxlan`/`zram`), stops/disables Docker + system `containerd`, sets `gpu_mem=16`, disables non-zram swap, sets `vm.swappiness=1` on workers, caps `systemd-journald` disk usage, and staggers reboots 1 minute apart.
+1. **`k3s/pre-k3s-hardening.yml`** — verifies memory cgroups, verifies `vxlan`/`zram` kernel modules (installing `linux-modules-extra-*` only if missing on older Ubuntu releases), stops/disables Docker + system `containerd`, sets `gpu_mem=16`, disables non-zram swap, sets `vm.swappiness=1` on workers, caps `systemd-journald` disk usage, and staggers reboots 1 minute apart.
 2. **`k3s/install-k3s.yml`** — configures `zram` and installs a lean K3s control plane (`disable-agent: true`, `egress-selector-mode: pod`, `disable-helm-controller: true`, `tls-san`) on `[k3s_master]` (`pi-10.lan`), joins `[k3s_workers]` (`pi-01.lan`–`pi-09.lan`) in batches of 3 pinned to the master's exact K3s version, and fetches the `0600` kubeconfig.
 3. **`k3s/setup-infra.yml`** — ensures `[k3s_infra]` (`pi-09.lan`) is labeled/tainted and deploys Traefik v3.8 (ports 80/443) + Kustomized `metrics-server` v0.8.1 onto it, keeping `pi-01.lan`–`pi-08.lan` free for application workloads.

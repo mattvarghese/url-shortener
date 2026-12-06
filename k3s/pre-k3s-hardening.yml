@@ -35,13 +35,51 @@
       register: cg
       changed_when: "'CHANGED' in cg.stdout"
 
-    - name: Install extra Raspberry Pi kernel modules (vxlan for Flannel, zram for master)
-      ansible.builtin.apt:
-        name: linux-modules-extra-raspi
-        state: present
-        update_cache: true
-        cache_valid_time: 3600
+    - name: Check required kernel modules (vxlan for Flannel, zram for master)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        missing=()
+        for mod in vxlan zram; do
+          if ! modprobe -n "$mod" >/dev/null 2>&1; then
+            missing+=("$mod")
+          fi
+        done
+        if [ "${#missing[@]}" -eq 0 ]; then
+          exit 0
+        fi
+        echo "MISSING:${missing[*]}"
+      args:
+        executable: /bin/bash
+      register: kmod_check
+      changed_when: false
+
+    - name: Install extra Raspberry Pi kernel modules if vxlan or zram is missing
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get -o DPkg::Lock::Timeout=120 update -qq
+        kver="$(uname -r)"
+        pkg=""
+        for candidate in "linux-modules-extra-${kver}" "linux-modules-extra-raspi"; do
+          cand="$(apt-cache policy "$candidate" 2>/dev/null | awk '/Candidate:/ {print $2}')"
+          if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
+            pkg="$candidate"
+            break
+          fi
+        done
+        if [ -z "$pkg" ]; then
+          echo "Error: missing kernel module(s) (${missing_mods}) for ${kver} and no linux-modules-extra package is available." >&2
+          exit 1
+        fi
+        apt-get install -y -o DPkg::Lock::Timeout=120 "$pkg"
+        echo "CHANGED:${pkg}"
+      args:
+        executable: /bin/bash
+      environment:
+        missing_mods: "{{ kmod_check.stdout | replace('MISSING:', '') | trim }}"
+      when: "'MISSING:' in kmod_check.stdout"
       register: extra_modules
+      changed_when: "'CHANGED:' in (extra_modules.stdout | default(''))"
 
     - name: Stop and disable Docker and system containerd (K3s bundles its own containerd)
       ansible.builtin.systemd:

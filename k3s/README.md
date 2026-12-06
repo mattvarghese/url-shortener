@@ -59,26 +59,64 @@ Inventory groups come from `../hosts.ini`:
 ```
 - `hosts: pis` targets all nodes; `become: true` runs as root.
 - First checks `/sys/fs/cgroup/cgroup.controllers`: on **Ubuntu 26.04 for Pi**, `memory` is already enabled by default in the kernel, so the task exits cleanly with no file edits and no reboot.
-- If `memory` is *not* active (e.g., on older Ubuntu or Raspberry Pi OS images), it auto-detects `cmdline.txt` across `/boot/firmware/current/cmdline.txt` (Ubuntu 26.04 A/B layout), `/boot/firmware/cmdline.txt`, and `/boot/cmdline.txt`, appends any missing tokens (`cgroup_enable=memory` and `cgroup_memory=1`) strictly to line 1 (`1s/$/ .../`), and prints `CHANGED` so Task 11 triggers a reboot only when needed.
+- If `memory` is *not* active (e.g., on older Ubuntu or Raspberry Pi OS images), it auto-detects `cmdline.txt` across `/boot/firmware/current/cmdline.txt` (Ubuntu 26.04 A/B layout), `/boot/firmware/cmdline.txt`, and `/boot/cmdline.txt`, appends any missing tokens (`cgroup_enable=memory` and `cgroup_memory=1`) strictly to line 1 (`1s/$/ .../`), and prints `CHANGED` so Task 12 triggers a reboot only when needed.
 
 **Why (`cgroup_enable=memory cgroup_memory=1`):**
 - Without memory cgroups enabled, `kubelet` and `containerd` cannot enforce pod `resources.limits.memory`, track per-pod memory usage, isolate OOM kills to a single container, or trigger memory-pressure eviction—and K3s will refuse to start.
 
-### Task 2 — Install extra Raspberry Pi kernel modules (`vxlan`, `zram`)
+### Tasks 2–3 — Verify `vxlan` & `zram` kernel modules (conditional fallback for older Ubuntu)
 ```yaml
-- name: Install extra Raspberry Pi kernel modules (vxlan for Flannel, zram for master)
-  ansible.builtin.apt:
-    name: linux-modules-extra-raspi
-    state: present
-    update_cache: true
-    cache_valid_time: 3600
+- name: Check required kernel modules (vxlan for Flannel, zram for master)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    missing=()
+    for mod in vxlan zram; do
+      if ! modprobe -n "$mod" >/dev/null 2>&1; then
+        missing+=("$mod")
+      fi
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+      exit 0
+    fi
+    echo "MISSING:${missing[*]}"
+  args:
+    executable: /bin/bash
+  register: kmod_check
+  changed_when: false
+
+- name: Install extra Raspberry Pi kernel modules if vxlan or zram is missing
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o DPkg::Lock::Timeout=120 update -qq
+    kver="$(uname -r)"
+    pkg=""
+    for candidate in "linux-modules-extra-${kver}" "linux-modules-extra-raspi"; do
+      cand="$(apt-cache policy "$candidate" 2>/dev/null | awk '/Candidate:/ {print $2}')"
+      if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
+        pkg="$candidate"
+        break
+      fi
+    done
+    if [ -z "$pkg" ]; then
+      echo "Error: missing kernel module(s) (${missing_mods}) for ${kver} and no linux-modules-extra package is available." >&2
+      exit 1
+    fi
+    apt-get install -y -o DPkg::Lock::Timeout=120 "$pkg"
+    echo "CHANGED:${pkg}"
+  args:
+    executable: /bin/bash
+  environment:
+    missing_mods: "{{ kmod_check.stdout | replace('MISSING:', '') | trim }}"
+  when: "'MISSING:' in kmod_check.stdout"
   register: extra_modules
+  changed_when: "'CHANGED:' in (extra_modules.stdout | default(''))"
 ```
-- Installs `linux-modules-extra-raspi` across all Pi nodes.
+- Probes `modprobe -n vxlan` and `modprobe -n zram` first.
+- On **Ubuntu 26.04 (`resolute`)**, Canonical removed `linux-modules-extra-raspi` and bundled `vxlan`/`zram` directly into the main `linux-modules-raspi` package, so Task 2 succeeds and Task 3 is skipped cleanly (zero apt changes, zero unnecessary reboots).
+- On older Ubuntu releases (e.g., 22.04) where either module is missing, Task 3 automatically locates and installs whichever of `linux-modules-extra-$(uname -r)` or `linux-modules-extra-raspi` has a real apt candidate (and fails loudly with `uname -r` if neither exists).
 
-**Why:** Ubuntu's stripped-down `linux-raspi` base kernel splits optional modules like `vxlan` (required by K3s's default Flannel VXLAN CNI on workers) and `zram` (required by `systemd-zram-generator` on the control plane) into `linux-modules-extra-raspi`. Installing it before K3s avoids `Unknown device type` (Flannel) and `Module zram not found` failures.
-
-### Task 3 — Stop and disable Docker and system containerd
+### Task 4 — Stop and disable Docker and system containerd
 ```yaml
 - name: Stop and disable Docker and system containerd (K3s bundles its own containerd)
   ansible.builtin.systemd:
@@ -95,7 +133,7 @@ Inventory groups come from `../hosts.ini`:
 
 **Why:** K3s bundles and manages its own `containerd` runtime. Leaving `docker.io` and a second system `containerd` running wastes **~80–150 MB of RAM** on every 1 GB Pi 3B.
 
-### Task 4 — Minimize GPU memory split for headless Pi 3B
+### Task 5 — Minimize GPU memory split for headless Pi 3B
 ```yaml
 - name: Minimize GPU memory split for headless Pi 3B
   ansible.builtin.blockinfile:
@@ -111,7 +149,7 @@ Inventory groups come from `../hosts.ini`:
 
 **Why:** Headless Pi 3B nodes don't need the default 64–76 MB reserved for the VideoCore GPU. Setting `gpu_mem=16` reclaims **~50–60 MB of usable RAM** on every node (applied on reboot).
 
-### Task 5 — Disable non-zram swap devices now
+### Task 6 — Disable non-zram swap devices now
 ```yaml
 - name: Disable non-zram swap devices now (preserves master zram0 on re-runs)
   ansible.builtin.shell: |
@@ -132,7 +170,7 @@ Inventory groups come from `../hosts.ini`:
 ```
 - Disables any active disk/file swap immediately while skipping `/dev/zram*` so re-running `pre-k3s-hardening.yml` after `install-k3s.yml` never kills the live `zram0` swap on `pi-10.lan`.
 
-### Task 6 — Remove disk swap entries from `/etc/fstab`
+### Task 7 — Remove disk swap entries from `/etc/fstab`
 ```yaml
 - name: Remove disk swap entries from fstab
   ansible.builtin.lineinfile:
@@ -142,11 +180,11 @@ Inventory groups come from `../hosts.ini`:
 ```
 - Deletes any persistent disk swap mount entries so microSD swap stays disabled after reboot.
 
-**Why turn off disk swap (Tasks 5 & 6):**
+**Why turn off disk swap (Tasks 6 & 7):**
 - **Kubernetes scheduling & predictability:** Worker `kubelet` nodes assume node memory capacity is real RAM; disk swap causes latency spikes and breaks memory-pressure eviction.
 - **MicroSD performance & lifespan on Pi 3B:** Swapping to a uSD card causes severe I/O stalls (thrashing that makes nodes miss K3s heartbeats and go `NotReady`) and burns through flash write endurance.
 
-### Task 7 — Set low swappiness on worker nodes
+### Task 8 — Set low swappiness on worker nodes
 ```yaml
 - name: Set low swappiness on worker nodes (master tunes swappiness for zram)
   ansible.posix.sysctl:
@@ -158,7 +196,7 @@ Inventory groups come from `../hosts.ini`:
 ```
 - Sets `vm.swappiness=1` persistently on worker nodes as defense in depth in case swap is ever enabled temporarily. Skips `[k3s_master]` so it never overwrites the control plane's `zram` sysctl tuning (`vm.swappiness=100`, `vm.page-cluster=0`) set by `install-k3s.yml`.
 
-### Tasks 8–10 — Cap `systemd-journald` disk usage to reduce microSD write wear
+### Tasks 9–11 — Cap `systemd-journald` disk usage to reduce microSD write wear
 ```yaml
 - name: Ensure systemd-journald drop-in directory exists
   ansible.builtin.file:
@@ -184,7 +222,7 @@ Inventory groups come from `../hosts.ini`:
 ```
 - Caps persistent journald logs on microSD to `64M` and volatile runtime logs in RAM to `32M`, protecting both 1 GB RAM and microSD endurance against chatty Kubernetes/kubelet logs.
 
-### Task 11 — Reboot if boot or kernel module config changed (staggered 1 min apart)
+### Task 12 — Reboot if boot or kernel module config changed (staggered 1 min apart)
 ```yaml
 - name: Reboot nodes to apply boot or kernel module changes (staggered 1 min apart)
   ansible.builtin.reboot:
@@ -222,7 +260,7 @@ This playbook is structured as **three sequential plays**:
 - **Why `pi-10.lan` as master:** The single K3s master is your cluster's single point of failure and runs a steady 24/7 baseline load. Putting it on the coolest node in the rack (`pi-10.lan`) gives the control plane the most thermal headroom.
 - You can optionally pin a specific K3s release on fresh installs with `-e k3s_version=v1.3x.y+k3s1`; otherwise Play 1 installs from the `stable` channel and automatically pins all workers in Play 2 to the exact version running on the master.
 
-#### Tasks 1.1–1.4 — Enable & tune `zram` compressed RAM swap on the control plane
+#### Tasks 1.1–1.5 — Enable & tune `zram` compressed RAM swap on the control plane
 ```yaml
 - name: Install systemd-zram-generator for compressed in-RAM swap (zero uSD writes)
   ansible.builtin.apt:
@@ -252,15 +290,28 @@ This playbook is structured as **three sequential plays**:
     - { name: "vm.swappiness", value: "100" }
     - { name: "vm.page-cluster", value: "0" }
 
+- name: Ensure zram kernel module is loaded before activating swap
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if [ ! -d /sys/module/zram ]; then
+      modprobe zram
+      udevadm settle
+      echo "CHANGED"
+    fi
+  args:
+    executable: /bin/bash
+  register: zram_mod
+  changed_when: "'CHANGED' in zram_mod.stdout"
+
 - name: Reload systemd and activate zram0 swap on control plane
   ansible.builtin.systemd:
     name: dev-zram0.swap
     state: "{{ 'restarted' if zram_cfg.changed else 'started' }}"
     daemon_reload: true
 ```
-- **Why:** Unlike disk swap, `zram` compresses cold pages **in RAM** (`zstd`) with **zero microSD writes**. Because `pi-10.lan` runs `disable-agent: true` (no `kubelet`), `zram` works with zero Kubernetes conflict and prevents control-plane memory bursts from ever locking up SSH. Setting `vm.swappiness=100` lets Linux proactively compress idle anonymous pages into zram before memory pressure spikes, and `vm.page-cluster=0` disables swap read-ahead (unnecessary for random-access RAM-backed zram). Restarting `dev-zram0.swap` when `zram_cfg.changed` ensures config edits apply immediately without rebooting.
+- **Why:** Unlike disk swap, `zram` compresses cold pages **in RAM** (`zstd`) with **zero microSD writes**. Because `pi-10.lan` runs `disable-agent: true` (no `kubelet`), `zram` works with zero Kubernetes conflict and prevents control-plane memory bursts from ever locking up SSH. Setting `vm.swappiness=100` lets Linux proactively compress idle anonymous pages into zram before memory pressure spikes, and `vm.page-cluster=0` disables swap read-ahead (unnecessary for random-access RAM-backed zram). Explicitly loading `modprobe zram && udevadm settle` before starting `dev-zram0.swap` prevents a 90-second systemd device timeout on a live Pi that has not rebooted yet, and restarting `dev-zram0.swap` when `zram_cfg.changed` ensures config edits apply immediately.
 
-#### Tasks 1.5–1.6 — Write lean control-plane-only `/etc/rancher/k3s/config.yaml`
+#### Tasks 1.6–1.7 — Write lean control-plane-only `/etc/rancher/k3s/config.yaml`
 ```yaml
 - name: Ensure /etc/rancher/k3s directory exists
   ansible.builtin.file:
@@ -293,7 +344,7 @@ This playbook is structured as **three sequential plays**:
 - **`tls-san`**: Bakes the master's LAN endpoint (e.g., `pi-10.lan`, plus `ansible_host` if different) into the API server TLS certificate so remote `kubectl` and workers verify TLS cleanly without `x509` SAN errors. *(Note: if adding `tls-san` to an already-installed cluster, clear the cached serving cert on the master before restarting K3s: `sudo k3s kubectl -n kube-system delete secret k3s-serving && sudo rm -f /var/lib/rancher/k3s/server/tls/dynamic-cert.json && sudo systemctl restart k3s`.)*
 - **`disable: [traefik, servicelb, metrics-server]`**: Prevents K3s from deploying bundled addons; `setup-infra.yml` deploys Traefik v3.8 and `metrics-server` v0.8.1 onto `pi-09.lan` instead.
 
-#### Tasks 1.7–1.9 — Install K3s server, restart on config change, and ensure running
+#### Tasks 1.8–1.10 — Install K3s server, restart on config change, and ensure running
 ```yaml
 - name: Install K3s server
   ansible.builtin.shell: |
@@ -321,7 +372,7 @@ This playbook is structured as **three sequential plays**:
 - `creates: /etc/systemd/system/k3s.service` makes the installer idempotent (and distinct from `k3s-agent.service`).
 - **What this installs on the master:** A pure headless Kubernetes control plane (`kube-apiserver`, `kube-controller-manager`, `kube-scheduler`, and embedded SQLite datastore) listening on TCP port `6443`, with no local `kubelet`/`containerd`. CoreDNS and `local-path-provisioner` automatically schedule onto the compute worker nodes once Play 2 joins them.
 
-#### Tasks 1.10–1.11 — Wait for `node-token` and `/readyz`
+#### Tasks 1.11–1.12 — Wait for `node-token` and `/readyz`
 ```yaml
 - name: Wait for node-token
   ansible.builtin.wait_for:
@@ -338,7 +389,7 @@ This playbook is structured as **three sequential plays**:
 ```
 - Waits until `node-token` exists and `kube-apiserver`'s `/readyz` endpoint returns `ok` (polling every 5s for up to 120s instead of a fixed sleep).
 
-#### Tasks 1.12–1.15 — Detect exact master K3s version and read join token securely
+#### Tasks 1.13–1.16 — Detect exact master K3s version and read join token securely
 ```yaml
 - name: Detect installed K3s version on master
   ansible.builtin.command: k3s --version
@@ -540,7 +591,7 @@ ansible pis -m ping
 ```bash
 ansible-playbook k3s/pre-k3s-hardening.yml
 ```
-All nodes run in parallel (up to `forks`); any nodes whose boot config (`cmdline.txt`, `config.txt` for `gpu_mem=16`) or extra kernel modules (`linux-modules-extra-raspi`) changed will stagger their reboots **1 minute apart** (`pre_reboot_delay`) to avoid DHCP bursts on the router, with a 10-minute wait per node after reboot starts. Re-running this playbook later is safe—it skips rebooting already-configured nodes and preserves `zram0` on `[k3s_master]`.
+All nodes run in parallel (up to `forks`); any nodes whose boot config (`cmdline.txt`, `config.txt` for `gpu_mem=16`) or fallback extra kernel modules changed will stagger their reboots **1 minute apart** (`pre_reboot_delay`) to avoid DHCP bursts on the router, with a 10-minute wait per node after reboot starts. Re-running this playbook later is safe—it skips rebooting already-configured nodes and preserves `zram0` on `[k3s_master]`.
 
 ### 3. Install K3s across the cluster
 ```bash
@@ -576,7 +627,7 @@ If `pi-10.lan` ever becomes completely unresponsive to SSH due to a memory spike
 1. **Power off `pi-10`** and insert its microSD card into your laptop.
 2. **Check the root `ext4` partition** with `lsblk` (typically `/dev/sda2` or `/dev/mmcblk0p2` — substitute your actual device below!), run a filesystem check, mount it, and disable `k3s.service` autostart:
    ```bash
-   sudo umount /dev/sda* 2>/dev/null || true
+   sudo umount /dev/sda?* 2>/dev/null || true
    sudo e2fsck -f -y /dev/sda2
    sudo mkdir -p /mnt/pi10
    sudo mount /dev/sda2 /mnt/pi10

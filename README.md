@@ -42,7 +42,7 @@ Turns the hardened Raspberry Pi 3B nodes into a memory-tuned K3s cluster using a
 - **Full walkthrough & prerequisites:** [`k3s/README.md`](k3s/README.md)
 - **Playbooks** (run from the repository root):
   ```bash
-  ansible-playbook k3s/pre-k3s-hardening.yml   # cgroups, linux-modules-extra-raspi, stop Docker/containerd, gpu_mem=16, disk swap off, journald cap, staggered reboots
+  ansible-playbook k3s/pre-k3s-hardening.yml   # cgroups, vxlan/zram module check (conditional extra-modules fallback), stop Docker/containerd, gpu_mem=16, disk swap off, journald cap, staggered reboots
   ansible-playbook k3s/install-k3s.yml         # lean K3s server + version-pinned workers (serial batches of 3) + fetch 0600 kubeconfig
   ansible-playbook k3s/setup-infra.yml         # label/taint infra node + deploy Traefik v3.8 & Kustomized metrics-server v0.8.1 from k3s/infra/
   ```

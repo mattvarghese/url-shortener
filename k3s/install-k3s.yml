@@ -35,6 +35,19 @@
         - { name: "vm.swappiness", value: "100" }
         - { name: "vm.page-cluster", value: "0" }
 
+    - name: Ensure zram kernel module is loaded before activating swap
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ ! -d /sys/module/zram ]; then
+          modprobe zram
+          udevadm settle
+          echo "CHANGED"
+        fi
+      args:
+        executable: /bin/bash
+      register: zram_mod
+      changed_when: "'CHANGED' in zram_mod.stdout"
+
     - name: Reload systemd and activate zram0 swap on control plane
       ansible.builtin.systemd:
         name: dev-zram0.swap

@@ -42,5 +42,11 @@ fi
 
 echo "Broadcasting 'shutdown ${SHUTDOWN_ARGS}' to all cluster nodes..."
 
-# Execute via Ansible with sudo elevation (--become)
-ansible pis -i "$INVENTORY" -m shell -a "shutdown ${SHUTDOWN_ARGS}" --become
+# Execute via Ansible with sudo elevation (--become).
+# For immediate halts/reboots ('now' or '+0'), use async fire-and-forget with a
+# 2s delay so sshd stays up long enough for Ansible to return cleanly (rc=0).
+if [[ " ${SHUTDOWN_ARGS} " != *" -c "* ]] && [[ " ${SHUTDOWN_ARGS} " =~ [[:space:]](now|\+0)[[:space:]] ]]; then
+    ansible pis -i "$INVENTORY" -B 5 -P 0 -m shell -a "sleep 2 && shutdown ${SHUTDOWN_ARGS}" --become
+else
+    ansible pis -i "$INVENTORY" -m shell -a "shutdown ${SHUTDOWN_ARGS}" --become
+fi

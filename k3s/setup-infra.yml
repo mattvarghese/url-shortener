@@ -1,0 +1,71 @@
+---
+- name: Gather hostname of dedicated K3s infra node
+  hosts: k3s_infra
+  gather_facts: true
+  tasks: []
+
+- name: Configure infra node and deploy Traefik + metrics-server
+  hosts: k3s_master
+  become: true
+  vars:
+    infra_node_name: "{{ hostvars[groups['k3s_infra'][0]]['ansible_hostname'] }}"
+    metrics_server_version: "v0.7.2"
+    remote_infra_dir: /tmp/k3s-infra
+  tasks:
+    - name: Wait until infra node is registered in K3s
+      ansible.builtin.command: "k3s kubectl get node {{ infra_node_name }}"
+      register: infra_node_check
+      retries: 12
+      delay: 10
+      until: infra_node_check.rc == 0
+      changed_when: false
+
+    - name: Label infra node ({{ infra_node_name }})
+      ansible.builtin.command: >
+        k3s kubectl label node {{ infra_node_name }}
+        node-role.kubernetes.io/infra=true --overwrite
+      changed_when: false
+
+    - name: Taint infra node ({{ infra_node_name }}) so app pods stay on compute workers
+      ansible.builtin.command: >
+        k3s kubectl taint node {{ infra_node_name }}
+        node-role.kubernetes.io/infra=true:NoSchedule --overwrite
+      changed_when: false
+
+    - name: Copy k3s/infra manifests to master
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/infra/"
+        dest: "{{ remote_infra_dir }}/"
+        mode: "0644"
+
+    - name: Apply Traefik ingress controller manifest
+      ansible.builtin.command: "k3s kubectl apply -f {{ remote_infra_dir }}/traefik.yaml"
+      register: traefik_apply
+      changed_when: "'created' in traefik_apply.stdout or 'configured' in traefik_apply.stdout"
+
+    - name: Apply upstream metrics-server manifest ({{ metrics_server_version }})
+      ansible.builtin.command: >
+        k3s kubectl apply -f
+        https://github.com/kubernetes-sigs/metrics-server/releases/download/{{ metrics_server_version }}/components.yaml
+      register: ms_apply
+      changed_when: "'created' in ms_apply.stdout or 'configured' in ms_apply.stdout"
+
+    - name: Patch metrics-server to pin to infra node with Pi 3B limits
+      ansible.builtin.command: >
+        k3s kubectl patch deployment metrics-server -n kube-system
+        --patch-file {{ remote_infra_dir }}/metrics-server-patch.yaml
+      register: ms_patch
+      changed_when: "'(no change)' not in ms_patch.stdout"
+
+    - name: Wait for Traefik rollout on {{ infra_node_name }}
+      ansible.builtin.command: k3s kubectl rollout status deployment/traefik -n traefik --timeout=180s
+      changed_when: false
+
+    - name: Wait for metrics-server rollout on {{ infra_node_name }}
+      ansible.builtin.command: k3s kubectl rollout status deployment/metrics-server -n kube-system --timeout=180s
+      changed_when: false
+
+    - name: Clean up temporary manifests on master
+      ansible.builtin.file:
+        path: "{{ remote_infra_dir }}"
+        state: absent

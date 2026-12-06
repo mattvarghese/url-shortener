@@ -1,0 +1,26 @@
+spec:
+  template:
+    spec:
+      nodeSelector:
+        node-role.kubernetes.io/infra: "true"
+      tolerations:
+        - key: node-role.kubernetes.io/infra
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      containers:
+        - name: metrics-server
+          args:
+            - --cert-dir=/tmp
+            - --secure-port=10250
+            - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
+            - --kubelet-use-node-status-port
+            - --metric-resolution=30s
+            - --kubelet-insecure-tls
+          resources:
+            requests:
+              cpu: 25m
+              memory: 40Mi
+            limits:
+              cpu: 250m
+              memory: 120Mi

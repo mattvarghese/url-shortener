@@ -1,14 +1,16 @@
 # K3s Setup — Detailed Walkthrough
 
 ## Overview
-This directory contains two Ansible playbooks:
+This directory contains three Ansible playbooks and a `infra/` manifests folder:
 - `pre-k3s-hardening.yml` — prepares every Pi 3B node before K3s is installed.
-- `install-k3s.yml` — installs the K3s control plane on one master and agents on the rest.
+- `install-k3s.yml` — installs the lean K3s control plane on one master and agents on the rest.
+- `setup-infra.yml` — labels/taints the dedicated infra node and deploys Traefik + `metrics-server` from `infra/`.
 
 Inventory groups come from `../hosts.ini`:
 - `[pis]` — all 10 nodes
-- `[k3s_master]` — `pi-10.lan` (single server/control plane)
-- `[k3s_workers]` — the other 9 nodes
+- `[k3s_master]` — `pi-10.lan` (coolest node: dedicated control plane, tainted `NoSchedule`)
+- `[k3s_workers]` — `pi-01.lan`–`pi-09.lan` (all 9 agent nodes)
+- `[k3s_infra]` — `pi-09.lan` (2nd coolest node: dedicated infra/edge node for Traefik + `metrics-server`, leaving `pi-01`–`pi-08` for app workloads)
 
 ---
 
@@ -334,6 +336,29 @@ This playbook is structured as **three sequential plays**:
 
 ---
 
+## `setup-infra.yml` and `infra/`
+
+Keeps cluster infrastructure (Ingress + metrics) off the 1 GB master (`pi-10.lan`) by pinning it to the dedicated infra node (`[k3s_infra]` → `pi-09.lan`, the second coolest Pi), while keeping `pi-01`–`pi-08` purely for application workloads.
+
+### Files in `k3s/infra/`
+- **`infra/traefik.yaml`** — Standard Kubernetes manifest for Traefik v3 (`traefik:v3.2`, default `IngressClass: traefik`):
+  - Pinned to `node-role.kubernetes.io/infra=true` with matching `NoSchedule` toleration.
+  - Uses `hostNetwork: true` (`dnsPolicy: ClusterFirstWithHostNet`, `strategy: Recreate`) to bind directly to ports **80** and **443** on `pi-09.lan`—giving you one clean LAN entry point (`http://pi-09.lan/...`) without needing `servicelb` or MetalLB.
+  - Health probe bound to `127.0.0.1:8080/ping` only (not exposed on LAN), with Pi 3B resource limits (`64Mi` request / `192Mi` limit).
+- **`infra/metrics-server-patch.yaml`** — Strategic-merge patch applied on top of upstream `metrics-server` (`v0.7.2`) to:
+  - Pin it to the `infra` node (`nodeSelector` + `toleration`).
+  - Enable `--kubelet-insecure-tls` (required for K3s's self-signed kubelet certs) and `--metric-resolution=30s` (gentler CPU usage on Pi 3Bs).
+  - Cap memory at `120Mi`.
+
+### What `setup-infra.yml` does
+1. **Play 1 (`hosts: k3s_infra`)**: Gathers the real Kubernetes node name (`ansible_hostname`, e.g., `pi-09`) dynamically from `[k3s_infra]` in `../hosts.ini`.
+2. **Play 2 (`hosts: k3s_master`)**:
+   - Waits until `pi-09` is registered in K3s.
+   - Labels `pi-09` with `node-role.kubernetes.io/infra=true` and taints it `node-role.kubernetes.io/infra=true:NoSchedule` so regular app pods stay on `pi-01`–`pi-08`.
+   - Copies `k3s/infra/` to `/tmp/k3s-infra` on `pi-10.lan`, applies `traefik.yaml`, applies upstream `metrics-server` `v0.7.2` + `metrics-server-patch.yaml`, waits for both rollouts to finish, and cleans up `/tmp/k3s-infra`.
+
+---
+
 ## Preparing the Base / Connecting Machine
 
 One-time setup on your workstation (e.g., Linux `amd64` laptop) before running the playbooks or connecting with `kubectl`:
@@ -382,18 +407,21 @@ ansible-playbook -i hosts.ini k3s/install-k3s.yml
 ```
 This installs the K3s server on `pi-10.lan`, joins `pi-01.lan`–`pi-09.lan` as worker agents one at a time (`serial: 1`), and fetches the rewritten admin kubeconfig to `k3s/k3s.yaml`.
 
-### 4. Verify with `kubectl`
+### 4. Deploy Traefik + `metrics-server` on the infra node (`pi-09.lan`)
 ```bash
-chmod 600 k3s/k3s.yaml
-export KUBECONFIG=k3s/k3s.yaml
-kubectl get nodes
+ansible-playbook -i hosts.ini k3s/setup-infra.yml
 ```
-All 10 nodes should come up `Ready`, with `pi-10` showing role `control-plane,master` (or `control-plane`).
+This labels and taints `pi-09` as your dedicated infra/edge node, deploys Traefik bound to ports `80`/`443` on `pi-09.lan`, deploys `metrics-server` pinned to `pi-09`, and waits for both pods to become Ready.
 
-> **Tip:** To avoid exporting `KUBECONFIG` in every new terminal (and to keep cluster credentials outside the git repo), move the file into the default location:
-> ```bash
-> mkdir -p ~/.kube
-> mv k3s/k3s.yaml ~/.kube/config
-> chmod 600 ~/.kube/config
-> kubectl get nodes
-> ```
+### 5. Verify with `kubectl`
+```bash
+mkdir -p ~/.kube
+mv k3s/k3s.yaml ~/.kube/config
+chmod 600 ~/.kube/config
+kubectl get nodes
+kubectl get pods -A -o wide
+kubectl top nodes
+```
+All 10 nodes should show `Ready` (`pi-10` as `control-plane,master`, `pi-09` as `infra`), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
+
+*(If you prefer not to overwrite `~/.kube/config`, run `chmod 600 k3s/k3s.yaml && export KUBECONFIG=k3s/k3s.yaml` instead.)*

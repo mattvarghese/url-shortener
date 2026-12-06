@@ -161,8 +161,6 @@
             - "kube-reserved=memory=100Mi"
             - "eviction-hard=memory.available<100Mi,nodefs.available<10%"
           {% if is_infra_node | bool %}
-          node-label:
-            - "node-role.kubernetes.io/infra=true"
           node-taint:
             - "node-role.kubernetes.io/infra=true:NoSchedule"
           {% endif %}

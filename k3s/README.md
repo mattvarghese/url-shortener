@@ -450,15 +450,13 @@ This playbook is structured as **three sequential plays**:
         - "kube-reserved=memory=100Mi"
         - "eviction-hard=memory.available<100Mi,nodefs.available<10%"
       {% if is_infra_node | bool %}
-      node-label:
-        - "node-role.kubernetes.io/infra=true"
       node-taint:
         - "node-role.kubernetes.io/infra=true:NoSchedule"
       {% endif %}
   register: agent_cfg
 ```
 - **Memory math on 943 MiB Pi 3B:** `system-reserved=100Mi` + `kube-reserved=100Mi` + `eviction-hard=100Mi` leaves `~643 MiB` `Allocatable` RAM per worker and gives `pi-09` comfortable headroom to run Traefik (`192Mi` limit) + `metrics-server` (`120Mi` limit) without triggering false `MemoryPressure` evictions, while still evicting runaway pods before kernel OOM locks up SSH.
-- **Pre-labeling/tainting `[k3s_infra]`:** Applying `node-label` and `node-taint` at join time prevents `coredns` and `local-path-provisioner` from racing onto `pi-09` before `setup-infra.yml` runs.
+- **Pre-tainting `[k3s_infra]`:** Applying `node-taint` at join time prevents `coredns` and `local-path-provisioner` from racing onto `pi-09` before `setup-infra.yml` runs. *(Kubernetes kubelet forbids self-assigning `node-role.kubernetes.io/*` labels via `--node-labels`, so `setup-infra.yml` applies the `node-role.kubernetes.io/infra=true` label from the control plane.)*
 
 #### Tasks 2.3–2.5 — Install K3s agent, restart on config change, and ensure running
 ```yaml

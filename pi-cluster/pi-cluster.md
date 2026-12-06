@@ -503,12 +503,14 @@ sudo apt install -y ansible
 
 ## 2. Draft Your Hosts Inventory
 
-Create an inventory tracking layout file named `hosts.ini`. Then paste your complete topology configuration mapping into it:
+Create an inventory file named [`hosts.ini`](../hosts.ini) at the **repository root** (so both the `pi-cluster/` scripts and `k3s/` playbooks share a single source of truth), along with [`ansible.cfg`](../ansible.cfg) (`inventory = hosts.ini`, `forks = 10`, `timeout = 60`):
 
 ```ini
 [all:vars]
 ansible_user=ubuntu
 ansible_ssh_private_key_file=~/.ssh/id_ed25519
+ansible_python_interpreter=/usr/bin/python3
+ansible_timeout=60
 
 [pis]
 pi-01.lan
@@ -523,9 +525,10 @@ pi-09.lan
 pi-10.lan
 
 [k3s_master]
-pi-01.lan
+pi-10.lan
 
 [k3s_workers]
+pi-01.lan
 pi-02.lan
 pi-03.lan
 pi-04.lan
@@ -534,15 +537,16 @@ pi-06.lan
 pi-07.lan
 pi-08.lan
 pi-09.lan
-pi-10.lan
 
+[k3s_infra]
+pi-09.lan
 ```
 
 .
 
 # Run the First Cluster-Wide Orchestration
 
-Let's run a live diagnostic check to prove your laptop controls the entire 10-node array.
+Let's run a live diagnostic check from the **repository root** to prove your laptop controls the entire 10-node array.
 
 ## 1. Test the Global Ping
 
@@ -550,7 +554,6 @@ Execute an Ansible ad-hoc ping module test. This confirms Python is happy on the
 
 ```bash
 ansible pis -i hosts.ini -m ping
-
 ```
 
 You should see a glorious wall of 10 green `"ping": "pong"` success status returns.
@@ -561,12 +564,17 @@ Let's see exactly how much memory your snap-purged base OS images are consuming 
 
 ```bash
 ansible pis -i hosts.ini -m shell -a "free -h"
-
 ```
 
 ## 3. Create utility scripts
 
-Create scripts such as `broadcast.sh`, `shutdown.sh` etc. as utility scripts.
+All cluster utility scripts live in `pi-cluster/` and read `../hosts.ini` automatically:
+- `broadcast.sh` — run a command in parallel across all Pis via Ansible.
+- `serialcast.sh` — run a command serially over SSH with live streaming output.
+- `shutdown.sh` — broadcast a confirmed `shutdown` across all Pis.
+- `restart-staggered.sh` — schedule staggered reboots (default 5 min apart).
+- `update.sh` / `update-parallel.sh` — run `sudo myupdate.sh` serially or in parallel with per-node logs.
+- `bulk-scp-up.sh` / `bulk-scp-down.sh` — copy files to or from all Pis.
 
 To allow automation scripts to execute privilege elevation hands-free, we need to instruct the remote OS configuration to allow the `ubuntu` user to run `sudo` without password intervention.
 
@@ -579,7 +587,6 @@ for i in {01..10}; do
   echo "--- Setting up passwordless sudo on pi-$i.lan ---"
   ssh -t ubuntu@pi-$i.lan "echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/90-ubuntu-user"
 done
-
 ```
 
 ### Step B: "Cloud-Init" Update
@@ -587,8 +594,7 @@ done
 If you only do the above, the next time you reboot the cluster cloud-init will wake up and completely overwrite or ignore the file we just created in Step A. To fix this, we must adjust cloud-init's core profile configuration file. 
 
 ```bash
-./broadcast.sh "echo 'user: { name: ubuntu, sudo: [\"ALL=(ALL) NOPASSWD:ALL\"] }' | sudo tee /etc/cloud/cloud.cfg.d/99-custom-user.cfg"
-
+./pi-cluster/broadcast.sh "echo 'user: { name: ubuntu, sudo: [\"ALL=(ALL) NOPASSWD:ALL\"] }' | sudo tee /etc/cloud/cloud.cfg.d/99-custom-user.cfg"
 ```
 
 ### Step C: Test with the `shutdown.sh` script
@@ -596,78 +602,40 @@ If you only do the above, the next time you reboot the cluster cloud-init will w
 Now that the authentication barriers are entirely cleared, test the parameterized shutdown script again using the reboot command:
 
 ```bash
-./shutdown.sh -r
-
+./pi-cluster/shutdown.sh -r
 ```
 
 ## 4. Create `apt upgrade` Utility
 
-Earlier, we created a bash function `myupdate` in root's `.bashrc`. However, that doesn't work with `./broadcast.sh` because when we do `sudo myupdate`, our `.bashrc` is not sourced. To fix this, we will make a `myupdate.sh` script
+Earlier, we created a bash function `myupdate` in root's `.bashrc`. However, that doesn't work with `./pi-cluster/broadcast.sh` because when we do `sudo myupdate`, our `.bashrc` is not sourced. To fix this, we use `pi-cluster/myupdate.sh`.
 
 ### A. Save a script on your laptop
 
-Create a local file named `myupdate.sh` in your workspace folder (`touch myupdate.sh`):
-
-```bash
-#!/usr/bin/env bash
-echo ""
-date
-echo "apt update && apt upgrade -y"
-echo ""
-apt update && apt upgrade -y
-echo ""
-date
-echo "apt clean; apt autoclean -y; apt autoremove --purge -y"
-echo ""
-apt clean; apt autoclean -y; apt autoremove --purge -y
-echo ""
-date
-echo "all done!"
-
-```
+The script lives at `pi-cluster/myupdate.sh` and uses non-interactive `apt-get` commands (`update`, `upgrade`, `clean`, `autoclean`, `autoremove --purge`).
 
 ### B. Copy the script to all 10 Pis using Ansible
 
-Instead of trying to inject lines into a text file or struggle with complex nesting, use Ansible's built-in ad-hoc `copy` module to safely push the executable file straight to the system binary path on every node:
+From the repository root, use Ansible's built-in ad-hoc `copy` module to safely push the executable file straight to `/usr/local/bin/myupdate.sh` on every node:
 
 ```bash
-ansible pis -i hosts.ini -m copy -a "src=myupdate.sh dest=/usr/local/bin/myupdate.sh mode=0755" --become
-
+ansible pis -i hosts.ini -m copy -a "src=pi-cluster/myupdate.sh dest=/usr/local/bin/myupdate.sh mode=0755" --become
 ```
 
-#### 3. Execute it perfectly
+### C. Execute it
 
-Because `/usr/local/bin` is in the default execution `$PATH` for every user (including root), it is now a native system command. You can run it across the entire rack cleanly with a single, un-nested command string:
+Because `/usr/local/bin` is in the default execution `$PATH` for every user (including root), you can run it across the cluster with:
 
 ```bash
-./broadcast.sh sudo myupdate.sh
-
+./pi-cluster/update.sh          # serial with live streaming output
+./pi-cluster/update-parallel.sh # parallel with per-node logs in /tmp
 ```
-We also create an `update.sh` script which does exactly this. We actually never need to run this, because there is the unattended upgrade. But it is nice to do the clean/autoclean/autoremove
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 ---
 
-## What's Next? (Pre-K3s Hardening Playbook)
+## What's Next? (K3s Cluster Setup)
 
-Once your ping returns green across the board, we shouldn't manually run the K3s installers yet. The Raspberry Pi 3B has exactly 1GB of RAM, meaning a couple of minor OS optimization missteps will trigger memory leaks or cause kernel deadlocks under cluster loads.
+Once all 10 Pis pass `ansible pis -i hosts.ini -m ping`, continue to **[`k3s/README.md`](../k3s/README.md)** for the full 1 GB Raspberry Pi 3B K3s setup:
 
-Before installing K3s, our next step should be writing a single **Ansible Playbook** to automate the following system hardening steps across all 10 nodes:
-
-1. **Enable cgroups** (Critical! K3s container engines will refuse to boot without `cgroups=memory` explicitly appended to `/boot/firmware/cmdline.txt`).
-2. **Standardize SWAP allocations** (MicroSD cards will choke if swap spaces aren't tightly capped or configured cleanly to avoid thrashing cascades).
-3. **Run `myupdate` baseline triggers** globally to verify total package parity.
-
-Should we draft that pre-K3s preparation playbook file next?
+1. **`k3s/pre-k3s-hardening.yml`** — verifies memory cgroups, stops/disables Docker + system `containerd`, sets `gpu_mem=16`, disables swap, sets `vm.swappiness=1`, and staggers reboots 1 minute apart.
+2. **`k3s/install-k3s.yml`** — installs a lean K3s control plane on `[k3s_master]` (`pi-10.lan`), joins `[k3s_workers]` (`pi-01.lan`–`pi-09.lan`) in batches of 3, and fetches the kubeconfig.
+3. **`k3s/setup-infra.yml`** — labels and taints `[k3s_infra]` (`pi-09.lan`) and deploys Traefik (ports 80/443) + `metrics-server` onto it, keeping `pi-01.lan`–`pi-08.lan` free for application workloads.

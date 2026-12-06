@@ -146,12 +146,16 @@ Inventory groups come from `../hosts.ini`:
 - name: Reboot nodes to apply boot config changes (staggered 1 min apart)
   ansible.builtin.reboot:
     pre_reboot_delay: "{{ ansible_play_hosts.index(inventory_hostname) * 60 }}"
-    reboot_timeout: 600
+    reboot_timeout: "{{ ansible_play_hosts.index(inventory_hostname) * 60 + 600 }}"
   when: cg.changed or gpu_cfg.changed
 ```
-- Runs in parallel across all nodes needing a reboot, staggering each Pi's shutdown by **1 minute** (`+0m`, `+1m`, …, `+9m`) so your Opal router only ever sees one DHCP request per minute while total wall-clock time drops to ~14 minutes.
-- `reboot_timeout: 600` waits up to 10 minutes after each node reboots for SSH to come back.
+- Runs in parallel across all nodes needing a reboot (`forks = 10` in `../ansible.cfg`), staggering each Pi's shutdown by **1 minute** (`+0m`, `+1m`, …, `+9m`).
+- `reboot_timeout` is set to `pre_reboot_delay + 600` so every node gets a full **10-minute wait ceiling after its own reboot starts** (because `ansible.builtin.reboot` counts `pre_reboot_delay` toward `reboot_timeout`). It's a max timeout, not a fixed sleep—Ansible finishes each node as soon as its SSH responds.
 - `when: cg.changed or gpu_cfg.changed` → skips rebooting nodes already configured.
+
+**Why 1-minute stagger & 10-minute ceiling:**
+- **1-minute stagger:** Rebooting all 10 Pis simultaneously sends a burst of DHCP requests that can overwhelm a small router (like the GL.iNet Opal). Spacing reboots 1 minute apart caps router load to 1 Pi per minute while still overlapping the boots in parallel (~14 minutes total wall-clock time instead of ~45+ minutes serially).
+- **10-minute ceiling (`reboot_timeout: 600`):** On Pi 3Bs running Ubuntu 26.04, a reboot can occasionally take 4–5+ minutes to finish boot services and answer SSH, which tripped the original 5-minute (`300`s) timeout. Raising the ceiling to 10 minutes prevents false timeouts without slowing down faster-booting nodes.
 
 ---
 

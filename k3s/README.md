@@ -618,6 +618,45 @@ All 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` (with `pi-09` labeled
 
 ---
 
+## Monitoring & Utilization
+
+### 1. OS-level utilization across all 10 Pis (including headless master `pi-10.lan`)
+
+From the repository root:
+
+```bash
+# Full memory and swap (including zram0 on pi-10.lan)
+./pi-cluster/broadcast.sh free -h
+
+# Compact RAM + load average + CPU temperature summary across all 10 Pis
+ansible pis -m shell -a "free -m | awk '/^Mem:/ {printf \"RAM: %d/%dMi (avail %dMi)  \", \$3, \$2, \$7}'; awk '{printf \"Load: %s %s %s  \", \$1, \$2, \$3}' /proc/loadavg; awk '{printf \"Temp: %.1fC\n\", \$1/1000}' /sys/class/thermal/thermal_zone0/temp"
+
+# Root microSD disk usage across all 10 Pis
+./pi-cluster/broadcast.sh df -h /
+
+# zram compression ratio and usage on the control plane (pi-10.lan)
+ssh ubuntu@pi-10.lan "free -h && echo '' && zramctl"
+```
+
+### 2. Kubernetes-level utilization (once `setup-infra.yml` finishes on `pi-09`)
+
+Powered by `metrics-server` running on `pi-09` (wait ~30–60s after rollout for the first scrape):
+
+```bash
+# Live CPU and RAM usage across all 9 worker nodes (pi-01..pi-09)
+kubectl top nodes
+
+# Live CPU and RAM usage per pod across all namespaces, heaviest RAM first
+kubectl top pods -A --sort-by=memory
+
+# Live watch of pod placement and status across nodes
+kubectl get pods -A -o wide
+```
+
+*(Note: `kubectl top nodes` only covers worker nodes running `kubelet` (`pi-01`–`pi-09`). Because `pi-10.lan` runs with `disable-agent: true`, use the OS-level commands above to monitor the control plane.)*
+
+---
+
 ## Troubleshooting & Recovery (If `pi-10.lan` Locks Up / Runs Out of Memory)
 
 If `pi-10.lan` ever becomes completely unresponsive to SSH due to a memory spike and `k3s.service` keeps locking it up on boot, you can recover it offline in ~30 seconds without re-flashing the SD card:

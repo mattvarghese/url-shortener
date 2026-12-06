@@ -69,16 +69,16 @@ Inventory groups come from `../hosts.ini`:
 - name: Check required kernel modules (vxlan for Flannel, zram for master)
   ansible.builtin.shell: |
     set -euo pipefail
-    missing=()
+    missing=""
     for mod in vxlan zram; do
       if ! modprobe -n "$mod" >/dev/null 2>&1; then
-        missing+=("$mod")
+        missing="${missing:+${missing} }${mod}"
       fi
     done
-    if [ "${#missing[@]}" -eq 0 ]; then
+    if [ -z "$missing" ]; then
       exit 0
     fi
-    echo "MISSING:${missing[*]}"
+    echo "MISSING:${missing}"
   args:
     executable: /bin/bash
   register: kmod_check

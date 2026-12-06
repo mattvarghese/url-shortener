@@ -24,5 +24,5 @@ if ! ssh-add -l >/dev/null 2>&1; then
     echo "------------------------------------------------"
 fi
 
-# Run the command and append a clean, colored separator line after every host block
-ansible pis -i "$INVENTORY" -m shell -a "$*" | sed "s/\(pi-[0-1][0-9].lan |.*\)/\n========================================================================\n\1/"
+# Run the command and append a clean separator line before every host block
+ansible pis -i "$INVENTORY" -m shell -a "$*" | sed "s/^\([^ ]* | .*\)$/\n========================================================================\n\1/"

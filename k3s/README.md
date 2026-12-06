@@ -8,7 +8,7 @@ This directory contains three Ansible playbooks and a `infra/` manifests folder:
 
 Inventory groups come from `../hosts.ini`:
 - `[pis]` — all 10 nodes
-- `[k3s_master]` — `pi-10.lan` (coolest node: dedicated control plane, tainted `NoSchedule`)
+- `[k3s_master]` — `pi-10.lan` (coolest node: pure headless control plane with `disable-agent: true` + `zram`)
 - `[k3s_workers]` — `pi-01.lan`–`pi-09.lan` (all 9 agent nodes)
 - `[k3s_infra]` — `pi-09.lan` (2nd coolest node: dedicated infra/edge node for Traefik + `metrics-server`, leaving `pi-01`–`pi-08` for app workloads)
 
@@ -174,30 +174,39 @@ This playbook is structured as **three sequential plays**:
 ```
 - **Why `pi-10.lan` as master:** The single K3s master is your cluster's single point of failure and runs a steady 24/7 baseline load. Putting it on the coolest node in the rack (`pi-10.lan`) gives the control plane the most thermal headroom.
 
-#### Tasks 1.1 & 1.2 — Write lean `/etc/rancher/k3s/config.yaml` for 1 GB Pi 3B
+#### Tasks 1.1–1.3 — Enable `zram` compressed RAM swap on the control plane
 ```yaml
-- name: Write lean K3s server config for 1GB Pi 3B
+- name: Configure zram0 (50% RAM compressed swap) on control plane
+  ansible.builtin.copy:
+    dest: /etc/systemd/zram-generator.conf
+    mode: "0644"
+    content: |
+      [zram0]
+      zram-size = ram / 2
+      compression-algorithm = zstd
+      swap-priority = 100
+```
+- Installs `systemd-zram-generator` and activates `dev-zram0.swap` on `pi-10.lan` only.
+- **Why:** Unlike disk swap, `zram` compresses cold pages **in RAM** with **zero microSD writes**. Because `pi-10.lan` runs `disable-agent: true` (no `kubelet`), `zram` works with zero Kubernetes conflict and prevents control-plane memory bursts from ever locking up SSH.
+
+#### Tasks 1.4 & 1.5 — Write lean control-plane-only `/etc/rancher/k3s/config.yaml`
+```yaml
+- name: Write lean control-plane-only K3s server config for 1GB Pi 3B
   ansible.builtin.copy:
     dest: /etc/rancher/k3s/config.yaml
     mode: "0644"
     content: |
+      disable-agent: true
       disable:
         - traefik
         - servicelb
         - metrics-server
-      node-taint:
-        - "node-role.kubernetes.io/control-plane=true:NoSchedule"
-      kubelet-arg:
-        - "system-reserved=memory=150Mi"
-        - "kube-reserved=memory=250Mi"
-        - "eviction-hard=memory.available<150Mi,nodefs.available<10%"
 ```
 **Why these settings are critical on a 1 GB Pi 3B:**
-- **`disable: [traefik, servicelb, metrics-server]`**: Default K3s spawns two heavy `helm-install-traefik` jobs, Traefik, ServiceLB, and `metrics-server` immediately on first boot—spiking RAM by **~250–350 MB** and freezing a 1 GB Pi 3B. Disabling them keeps `pi-10.lan` lean (~350–450 MB total RAM), and you can deploy a lightweight ingress on a worker later if needed.
-- **`node-taint: node-role.kubernetes.io/control-plane=true:NoSchedule`**: Keeps application pods (and system pods like CoreDNS and `local-path-provisioner`) off `pi-10.lan` so they schedule onto `pi-01`–`pi-09` instead, reserving `pi-10.lan`'s 1 GB RAM strictly for the control plane.
-- **`system-reserved` / `kube-reserved` / `eviction-hard`**: Reserves memory for Ubuntu/SSH and K3s and forces kubelet to evict pods if free memory drops below 150 MiB—preventing OOM lockups.
+- **`disable-agent: true`**: By default, `k3s server` also runs a full agent (`kubelet` + `containerd` + Flannel + `kube-proxy`), consuming an extra **~200–300 MB of RAM**. Since `pi-10.lan` never runs pods (all workloads run on `pi-01`–`pi-09`), turning off the local agent turns `pi-10.lan` into a pure headless control plane with plenty of RAM headroom. *(Note: with `disable-agent: true`, `kubectl get nodes` lists the **9 worker nodes** `pi-01`–`pi-09`, not `pi-10`—that's expected.)*
+- **`disable: [traefik, servicelb, metrics-server]`**: Prevents K3s from running default Traefik/Helm/metrics-server jobs; `setup-infra.yml` deploys Traefik and `metrics-server` onto `pi-09.lan` instead.
 
-#### Task 1.3 — Install K3s server
+#### Task 1.6 — Install K3s server (and restart if config changed)
 ```yaml
 - name: Install K3s server
   ansible.builtin.shell: |
@@ -209,10 +218,9 @@ This playbook is structured as **three sequential plays**:
   register: k3s_server_install
 ```
 - Downloads and runs the official K3s installer, which sets up and starts `k3s.service` reading `/etc/rancher/k3s/config.yaml`.
-- `creates: /usr/local/bin/k3s` → skips the task if K3s is already installed (idempotency guard).
-- `register: k3s_server_install` records whether this was a fresh install so we only pause on first boot.
+- `creates: /usr/local/bin/k3s` skips reinstalling if already present, and a follow-up task restarts `k3s.service` automatically if `config.yaml` changed on an existing install.
 
-**What this installs on the master:** A single lightweight binary providing the Kubernetes control plane (`kube-apiserver`, `kube-controller-manager`, `kube-scheduler`), embedded SQLite datastore, `containerd`, and Flannel CNI, listening on TCP port `6443` (with CoreDNS and `local-path-provisioner` scheduling onto the worker nodes once Play 2 joins them).
+**What this installs on the master:** A pure headless Kubernetes control plane (`kube-apiserver`, `kube-controller-manager`, `kube-scheduler`, and embedded SQLite datastore) listening on TCP port `6443`, with no local `kubelet`/`containerd`. CoreDNS and `local-path-provisioner` automatically schedule onto the worker nodes once Play 2 joins them.
 
 #### Task 1.4 — Wait for node-token
 ```yaml
@@ -427,6 +435,31 @@ kubectl get nodes
 kubectl get pods -A -o wide
 kubectl top nodes
 ```
-All 10 nodes should show `Ready` (`pi-10` as `control-plane,master`, `pi-09` as `infra`), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
+All 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` (with `pi-09` labeled `infra`; `pi-10` is a pure control-plane server with `disable-agent: true`, so it serves the API without registering as a schedulable node), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
 
 *(If you prefer not to overwrite `~/.kube/config`, run `chmod 600 k3s/k3s.yaml && export KUBECONFIG=k3s/k3s.yaml` instead.)*
+
+---
+
+## Troubleshooting & Recovery (If `pi-10.lan` Locks Up / Runs Out of Memory)
+
+If `pi-10.lan` ever becomes completely unresponsive to SSH due to a memory spike and `k3s.service` keeps locking it up on boot, you can recover it offline in ~30 seconds without re-flashing the SD card:
+
+1. **Power off `pi-10`** and insert its microSD card into your laptop.
+2. **Check the root `ext4` partition** with `lsblk` (typically `/dev/sda2` or `/dev/mmcblk0p2`), run a filesystem check, mount it, and disable `k3s.service` autostart:
+   ```bash
+   sudo umount /dev/sda* 2>/dev/null || true
+   sudo e2fsck -f -y /dev/sda2
+   sudo mkdir -p /mnt/pi10
+   sudo mount /dev/sda2 /mnt/pi10
+   sudo rm -f /mnt/pi10/etc/systemd/system/multi-user.target.wants/k3s.service
+   sudo umount /mnt/pi10
+   ```
+3. **Put the microSD card back into `pi-10` and power it on.** It will boot cleanly to Ubuntu with SSH working (without auto-starting K3s).
+4. **Re-apply the lean K3s config and restart `k3s`** from the repository root on your laptop:
+   ```bash
+   ansible-playbook k3s/install-k3s.yml
+   ```
+   - Keeping the existing install (instead of running `k3s-uninstall.sh`) preserves `pi-10`'s `node-token` so any workers that already joined reconnect automatically.
+   - If you ever *do* want a completely fresh reinstall from scratch, run `sudo /usr/local/bin/k3s-uninstall.sh` on `pi-10.lan` (and `sudo /usr/local/bin/k3s-agent-uninstall.sh` on any already-joined workers) before re-running `install-k3s.yml`.
+   - If `kubectl get nodes` shows a leftover stale `pi-10 NotReady` entry from before `disable-agent: true` was enabled, remove it with `kubectl delete node pi-10`.

@@ -3,27 +3,47 @@
   hosts: k3s_master
   become: true
   tasks:
+    - name: Install systemd-zram-generator for compressed in-RAM swap (zero uSD writes)
+      ansible.builtin.apt:
+        name: systemd-zram-generator
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Configure zram0 (50% RAM compressed swap) on control plane
+      ansible.builtin.copy:
+        dest: /etc/systemd/zram-generator.conf
+        mode: "0644"
+        content: |
+          [zram0]
+          zram-size = ram / 2
+          compression-algorithm = zstd
+          swap-priority = 100
+      register: zram_cfg
+
+    - name: Reload systemd and activate zram0 swap on control plane
+      ansible.builtin.systemd:
+        name: dev-zram0.swap
+        state: started
+        daemon_reload: true
+
     - name: Ensure /etc/rancher/k3s directory exists
       ansible.builtin.file:
         path: /etc/rancher/k3s
         state: directory
         mode: "0755"
 
-    - name: Write lean K3s server config for 1GB Pi 3B
+    - name: Write lean control-plane-only K3s server config for 1GB Pi 3B
       ansible.builtin.copy:
         dest: /etc/rancher/k3s/config.yaml
         mode: "0644"
         content: |
+          disable-agent: true
           disable:
             - traefik
             - servicelb
             - metrics-server
-          node-taint:
-            - "node-role.kubernetes.io/control-plane=true:NoSchedule"
-          kubelet-arg:
-            - "system-reserved=memory=150Mi"
-            - "kube-reserved=memory=250Mi"
-            - "eviction-hard=memory.available<150Mi,nodefs.available<10%"
+      register: master_cfg
 
     - name: Install K3s server
       ansible.builtin.shell: |
@@ -34,15 +54,29 @@
         creates: /usr/local/bin/k3s
       register: k3s_server_install
 
+    - name: Restart K3s server if config changed on existing install
+      ansible.builtin.systemd:
+        name: k3s
+        state: restarted
+        enabled: true
+      when: master_cfg.changed and not k3s_server_install.changed
+      register: k3s_server_restarted
+
+    - name: Ensure K3s server service is enabled and running
+      ansible.builtin.systemd:
+        name: k3s
+        state: started
+        enabled: true
+
     - name: Wait for node-token
       ansible.builtin.wait_for:
         path: /var/lib/rancher/k3s/server/node-token
         timeout: 120
 
-    - name: Let K3s server settle after first boot
+    - name: Let K3s server settle after first boot or restart
       ansible.builtin.pause:
         seconds: 30
-      when: k3s_server_install.changed
+      when: k3s_server_install.changed or k3s_server_restarted.changed
 
     - name: Read node token
       ansible.builtin.slurp:
@@ -85,6 +119,12 @@
       args:
         executable: /bin/bash
         creates: /usr/local/bin/k3s
+
+    - name: Ensure K3s agent service is enabled and running
+      ansible.builtin.systemd:
+        name: k3s-agent
+        state: started
+        enabled: true
 
 - name: Fetch kubeconfig to control machine
   hosts: k3s_master

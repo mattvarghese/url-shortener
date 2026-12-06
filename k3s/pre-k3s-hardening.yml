@@ -1,6 +1,7 @@
 ---
 - name: Pre-K3s hardening for Pi 3B nodes
   hosts: pis
+  serial: 1
   become: true
   tasks:
     - name: Ensure memory cgroups are enabled

@@ -10,11 +10,17 @@
       args:
         executable: /bin/bash
         creates: /usr/local/bin/k3s
+      register: k3s_server_install
 
     - name: Wait for node-token
       ansible.builtin.wait_for:
         path: /var/lib/rancher/k3s/server/node-token
         timeout: 120
+
+    - name: Let K3s server settle after first boot
+      ansible.builtin.pause:
+        seconds: 30
+      when: k3s_server_install.changed
 
     - name: Read node token
       ansible.builtin.slurp:
@@ -28,6 +34,7 @@
 
 - name: Install K3s agents on workers
   hosts: k3s_workers
+  serial: 1
   become: true
   vars:
     k3s_master_host: "{{ hostvars[groups['k3s_master'][0]]['inventory_hostname'] }}"

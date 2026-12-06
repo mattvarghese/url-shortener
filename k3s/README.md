@@ -18,6 +18,7 @@ Inventory groups come from `../hosts.ini`:
 ```yaml
 - name: Pre-K3s hardening for Pi 3B nodes
   hosts: pis          # runs on all 10 nodes
+  serial: 1           # one node at a time (avoids simultaneous reboot/DHCP bursts)
   become: true        # use sudo
 ```
 
@@ -122,7 +123,7 @@ Inventory groups come from `../hosts.ini`:
 
 This playbook is structured as **three sequential plays**:
 1. **Play 1 (Master)** — installs the K3s control plane on `pi-10.lan` and reads its cluster join token into memory.
-2. **Play 2 (Workers)** — installs K3s agents on the other 9 nodes in parallel, joining them to the master using that token.
+2. **Play 2 (Workers)** — installs K3s agents on the other 9 nodes one at a time (`serial: 1`), joining them to the master using that token.
 3. **Play 3 (Kubeconfig)** — copies the admin `kubeconfig` to your workstation and rewrites its server address so `kubectl` can talk to the cluster remotely.
 
 ### Play 1 — Master install
@@ -143,9 +144,11 @@ This playbook is structured as **three sequential plays**:
   args:
     executable: /bin/bash
     creates: /usr/local/bin/k3s
+  register: k3s_server_install
 ```
 - Downloads and runs the official K3s installer, which sets up and starts `k3s.service` as a systemd unit.
 - `creates: /usr/local/bin/k3s` → skips the task if K3s is already installed (idempotency guard).
+- `register: k3s_server_install` records whether this was a fresh install so we only pause on first boot.
 
 **What this installs on the master:** A single lightweight binary providing the full Kubernetes control plane (`kube-apiserver`, `kube-controller-manager`, `kube-scheduler`), an embedded SQLite datastore (instead of heavier etcd), `containerd`, Flannel CNI networking, CoreDNS, Traefik ingress, and `metrics-server`, listening on TCP port `6443`.
 
@@ -160,7 +163,18 @@ This playbook is structured as **three sequential plays**:
 
 **Why:** On a Pi 3B, first-time K3s startup (generating TLS certificates, initializing the datastore, and writing the join token) takes a little time after the installer exits. Waiting avoids a race condition in the next task.
 
-#### Task 1.3 — Read node token
+#### Task 1.3 — Let K3s server settle after first boot
+```yaml
+- name: Let K3s server settle after first boot
+  ansible.builtin.pause:
+    seconds: 30
+  when: k3s_server_install.changed
+```
+- Waits 30 seconds locally on the control machine after a fresh master install (skipped on re-runs).
+
+**Why:** On a 1 GB Pi 3B, K3s server spikes CPU and uSD I/O right after first boot while launching CoreDNS, Traefik, and `metrics-server`. A short pause (combined with `ansible_timeout=60` in `../hosts.ini`) prevents subsequent `sudo` tasks from timing out under that initial load.
+
+#### Task 1.4 — Read node token
 ```yaml
 - name: Read node token
   ansible.builtin.slurp:
@@ -171,7 +185,7 @@ This playbook is structured as **three sequential plays**:
 
 **Why:** Using `slurp` keeps the join secret in Ansible memory rather than writing a temporary file to disk on your workstation.
 
-#### Task 1.4 — Expose token as fact
+#### Task 1.5 — Expose token as fact
 ```yaml
 - name: Expose token as fact
   ansible.builtin.set_fact:
@@ -187,11 +201,13 @@ This playbook is structured as **three sequential plays**:
 ```yaml
 - name: Install K3s agents on workers
   hosts: k3s_workers
+  serial: 1
   become: true
   vars:
     k3s_master_host: "{{ hostvars[groups['k3s_master'][0]]['inventory_hostname'] }}"
     k3s_token: "{{ hostvars[groups['k3s_master'][0]]['k3s_token'] }}"
 ```
+- `serial: 1` installs and joins one worker at a time, keeping download bandwidth and control-plane registration load gentle on the Opal router and 1 GB `pi-10.lan` master.
 - `hostvars[groups['k3s_master'][0]]` reads variables from the first (and only) host in `[k3s_master]`, pulling both its hostname (`pi-10.lan`) and the `k3s_token` fact captured in Play 1.
 
 **Why:** This dynamically wires the workers to whichever node is listed under `[k3s_master]` in `../hosts.ini`—no hardcoded master hostname or manually copy-pasted tokens.
@@ -295,7 +311,7 @@ Any nodes whose `/boot/firmware/cmdline.txt` needed the memory cgroup flags will
 ```bash
 ansible-playbook -i hosts.ini k3s/install-k3s.yml
 ```
-This installs the K3s server on `pi-10.lan`, joins `pi-01.lan`–`pi-09.lan` as worker agents in parallel, and fetches the rewritten admin kubeconfig to `k3s/k3s.yaml`.
+This installs the K3s server on `pi-10.lan`, joins `pi-01.lan`–`pi-09.lan` as worker agents one at a time (`serial: 1`), and fetches the rewritten admin kubeconfig to `k3s/k3s.yaml`.
 
 ### 4. Verify with `kubectl`
 ```bash

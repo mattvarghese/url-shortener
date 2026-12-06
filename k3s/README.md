@@ -21,12 +21,25 @@ Inventory groups come from `../hosts.ini`:
   become: true        # use sudo
 ```
 
-### Task 1 — Ensure cgroup tokens in cmdline.txt
+### Task 1 — Ensure memory cgroups are enabled
 ```yaml
-- name: Ensure cgroup tokens in /boot/firmware/cmdline.txt
+- name: Ensure memory cgroups are enabled
   ansible.builtin.shell: |
     set -e
-    F=/boot/firmware/cmdline.txt
+    if grep -qw 'memory' /sys/fs/cgroup/cgroup.controllers 2>/dev/null; then
+      exit 0
+    fi
+    F=""
+    for candidate in /boot/firmware/current/cmdline.txt /boot/firmware/cmdline.txt /boot/cmdline.txt; do
+      if [ -f "$candidate" ]; then
+        F="$candidate"
+        break
+      fi
+    done
+    if [ -z "$F" ]; then
+      echo "Error: memory cgroup not enabled and no cmdline.txt found" >&2
+      exit 1
+    fi
     changed=0
     for tok in cgroup_enable=memory cgroup_memory=1; do
       if ! grep -qE "(^|[[:space:]])${tok}([[:space:]]|$)" "$F"; then
@@ -43,15 +56,15 @@ Inventory groups come from `../hosts.ini`:
   changed_when: "'CHANGED' in cg.stdout"
 ```
 - `hosts: pis` targets all nodes; `become: true` runs as root.
-- Checks `/boot/firmware/cmdline.txt` for each token (`cgroup_enable=memory` and `cgroup_memory=1`) and appends any missing one to the single kernel command line.
-- Only prints `CHANGED` when the file was actually modified, so `changed_when: "'CHANGED' in cg.stdout"` makes the task genuinely idempotent and avoids unnecessary reboots on repeat runs.
+- First checks `/sys/fs/cgroup/cgroup.controllers`: on **Ubuntu 26.04 for Pi**, `memory` is already enabled by default in the kernel, so the task exits cleanly with no file edits and no reboot.
+- If `memory` is *not* active (e.g., on older Ubuntu or Raspberry Pi OS images), it auto-detects `cmdline.txt` across `/boot/firmware/current/cmdline.txt` (Ubuntu 26.04 A/B layout), `/boot/firmware/cmdline.txt`, and `/boot/cmdline.txt`, appends any missing tokens (`cgroup_enable=memory` and `cgroup_memory=1`), and prints `CHANGED` so Task 5 triggers a reboot only when needed.
 
 **Why (`cgroup_enable=memory cgroup_memory=1`):**
 - Linux **cgroups** (control groups) are how the kernel meters and caps CPU, memory, and I/O per container.
-- On Raspberry Pi kernels (Raspberry Pi OS and Ubuntu for Pi), the **memory cgroup controller** is disabled at boot by default to save a few megabytes of kernel RAM overhead on small boards.
+- On many Raspberry Pi kernels (Raspberry Pi OS and older Ubuntu for Pi releases), the **memory cgroup controller** is disabled at boot by default to save a few megabytes of kernel RAM overhead on small boards.
 - `cgroup_enable=memory` tells the kernel to activate the memory cgroup subsystem, and `cgroup_memory=1` enables memory accounting/limits within it (both are standard on Raspberry Pi boot configs across cgroup v1/v2 kernels).
 - Without memory cgroups enabled, `kubelet` and `containerd` cannot enforce pod `resources.limits.memory`, track per-pod memory usage, isolate OOM kills to a single container, or trigger memory-pressure eviction—and K3s will refuse to start.
-- Because kernel command-line parameters in `/boot/firmware/cmdline.txt` are only read by the bootloader at startup, a **reboot** (Task 5) is required for the change to take effect.
+- Because kernel command-line parameters in `cmdline.txt` are only read by the bootloader at startup, a **reboot** (Task 5) is required whenever `cmdline.txt` is modified.
 
 ### Task 2 — Disable swap now
 ```yaml

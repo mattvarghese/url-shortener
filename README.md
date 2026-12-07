@@ -27,7 +27,8 @@ Sets up the physical network, flashes Ubuntu 26.04 Server (`arm64`) onto a base 
   - `pi-cluster/broadcast.sh <cmd>` — run a command across all Pis in parallel via Ansible.
   - `pi-cluster/serialcast.sh <cmd>` — run a command serially over SSH with live streaming output.
   - `pi-cluster/status.sh` — display a live OS & K3s health table across all Pis (including agentless control-plane nodes).
-  - `pi-cluster/update.sh` / `pi-cluster/update-parallel.sh` — run `sudo /usr/local/bin/myupdate.sh` serially or in parallel (with per-node logs in a private `/tmp/pi-update-*` directory).
+  - `pi-cluster/update-parallel.sh` (preferred) / `pi-cluster/update-serial.sh` — run `sudo /usr/local/bin/myupdate.sh` across all Pis; prefer `update-parallel.sh` (much faster, with per-node logs in a private `/tmp/pi-update-*` directory) over `update-serial.sh` (one node at a time with live streaming output).
+  - `pi-cluster/update-k3s.sh` — interactively upgrade K3s (master -> workers staggered >= 60s), Traefik v3.x, `metrics-server`, and workstation `kubectl` with SQLite checkpoint & rollback support (`--check`, `--rollback`).
   - `pi-cluster/bulk-scp-up.sh` / `pi-cluster/bulk-scp-down.sh` — copy files to or from every Pi.
   - `pi-cluster/shutdown.sh [args...]` — confirmed cluster shutdown (defaults to `-h now`, or pass e.g. `-r now`, `-r +1`, `-c`).
   - `pi-cluster/restart-staggered.sh [-y] [interval_minutes]` — confirmed staggered reboots (default 5 minutes apart).
@@ -46,6 +47,7 @@ Turns the hardened Raspberry Pi 3B nodes into a memory-tuned K3s cluster using a
   ansible-playbook k3s/pre-k3s-hardening.yml   # cgroups, vxlan/zram module check (conditional extra-modules fallback), stop Docker/containerd, gpu_mem=16, disk swap off, journald cap, staggered reboots
   ansible-playbook k3s/install-k3s.yml         # lean K3s server + version-pinned workers (serial batches of 3) + fetch 0600 kubeconfig
   ansible-playbook k3s/setup-infra.yml         # label/taint infra node + deploy Traefik v3.8 & Kustomized metrics-server v0.8.1 from k3s/infra/
+  ./pi-cluster/update-k3s.sh                   # interactive in-place upgrade of K3s, Traefik, metrics-server, & kubectl (checkpoint + --rollback)
   ansible-playbook k3s/uninstall-k3s.yml       # optional full Phase 2 rollback (K3s, zram, k3s/k3s.yaml, & hardening; pass -e undo_hardening=false to keep hardening)
   ```
 

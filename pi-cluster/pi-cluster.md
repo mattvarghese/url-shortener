@@ -584,7 +584,8 @@ All cluster utility scripts live in `pi-cluster/` and share `pi-cluster/_invento
 - `status.sh` — display a live OS & K3s health table across all Pis (load, RAM, swap/zram, temp, disk, K3s service status).
 - `shutdown.sh [args...]` — broadcast a confirmed `shutdown` across all Pis (defaults to `-h now`, or pass e.g. `-r now`, `-r +1`, `-c`).
 - `restart-staggered.sh [-y] [interval_minutes]` — schedule confirmed staggered reboots (default 5 min apart).
-- `update.sh` / `update-parallel.sh` — run `sudo /usr/local/bin/myupdate.sh` serially or in parallel with per-node logs in a private `/tmp/pi-update-*` directory.
+- `update-parallel.sh` (preferred) / `update-serial.sh` — run `sudo /usr/local/bin/myupdate.sh` across all Pis; prefer `update-parallel.sh` (much faster, with per-node logs in a private `/tmp/pi-update-*` directory) over `update-serial.sh` (serial, live streaming output).
+- `update-k3s.sh` — safely upgrade K3s, Traefik, `metrics-server`, and local `kubectl` with >= 60s stagger and checkpoint/rollback (see [`k3s/README.md`](../k3s/README.md)).
 - `bulk-scp-up.sh` / `bulk-scp-down.sh` — copy files to or from all Pis.
 
 To allow automation scripts to execute privilege elevation hands-free, we need to instruct the remote OS configuration to allow the `ubuntu` user to run `sudo` without password intervention.
@@ -640,11 +641,11 @@ ansible pis -m copy -a "src=pi-cluster/myupdate.sh dest=/usr/local/bin/myupdate.
 
 ### C. Execute it
 
-Because `/usr/local/bin` is in the default execution `$PATH` for every user (including root), you can run it across the cluster with:
+Because `/usr/local/bin` is in the default execution `$PATH` for every user (including root), you can run it across the cluster with (**prefer `update-parallel.sh`**—updating all 10 Pis in parallel finishes much faster than running one node at a time):
 
 ```bash
-./pi-cluster/update.sh          # serial with live streaming output
-./pi-cluster/update-parallel.sh # parallel with per-node logs in /tmp
+./pi-cluster/update-parallel.sh # preferred: parallel (much faster) with per-node logs in /tmp
+./pi-cluster/update-serial.sh   # serial with live streaming output (slower)
 ```
 
 ---

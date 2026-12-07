@@ -736,6 +736,66 @@ kubectl get pods -A -o wide
 
 ---
 
+## Updating the Cluster (`pi-cluster/update-k3s.sh`)
+
+To upgrade K3s (master + workers + bundled CoreDNS/`local-path-provisioner`), external ecosystem components (Traefik v3.x, `metrics-server`), and your workstation `kubectl` without losing cluster state or persistent data, run `pi-cluster/update-k3s.sh` from the repository root:
+
+```bash
+# Default interactive mode: inspects live versions, runs pre-flight checks,
+# displays the full Upgrade Plan table, and asks [y/N] before changing anything
+./pi-cluster/update-k3s.sh
+```
+
+### Common Options
+```bash
+# Read-only check & upgrade plan (zero mutations, zero downloads, zero sudo)
+./pi-cluster/update-k3s.sh --check
+
+# Upgrade only specific components (subset of: k3s,traefik,metrics-server,kubectl)
+./pi-cluster/update-k3s.sh --only k3s --stagger 90
+./pi-cluster/update-k3s.sh --only traefik,metrics-server
+
+# Skip workstation kubectl (cluster-only, non-interactive)
+./pi-cluster/update-k3s.sh --skip kubectl -y
+
+# Pin exact versions (still enforces Kubernetes skew rules & Traefik v3.x guard)
+./pi-cluster/update-k3s.sh --k3s-version v1.37.4+k3s1 --traefik-version v3.8.1
+
+# Skip syncing updated tags back into k3s/infra/traefik.yaml & k3s/setup-infra.yml
+./pi-cluster/update-k3s.sh --no-repo-sync
+```
+
+All flags: `--help`, `--check`/`--dry-run`, `-y`/`--yes`, `--only <csv>`, `--skip <csv>`, `--k3s-channel <chan>`, `--k3s-version <ver>`, `--traefik-version <tag>`, `--metrics-server-version <tag>`, `--kubectl-version <ver>`, `--stagger <sec>` (default `60`, minimum `60`), `--drain-infra`, `--no-repo-sync`, `--no-auto-rollback`, and `--rollback [latest|<dir>]`.
+
+### How the Upgrade Sequence Protects 1 GB Pi 3Bs & Your Data
+1. **Pre-flight gates:** Verifies SSH reachability across all Pis, requires `>= 600 MiB` free and `< 85%` used on `/` per node, checks `zram0` on the master, resolves every worker's Kubernetes node name (`node-name:` or lowercase short hostname), verifies every worker is `Ready` and not cordoned, and checks `kubectl get pdb -A` for zero-disruption PDBs that would deadlock `kubectl drain`.
+2. **Kubernetes version skew & +1 minor stepping:** Never skips minor versions—if the `stable` channel is 2+ minors ahead of your cluster, `update-k3s.sh` automatically caps the run to the next single minor (`v1.<current+1>`) so you can verify health before re-running for the next hop. Local `kubectl` is matched to the cluster's minor (`stable-1.<minor>.txt`) and hard-gated within ±1 minor skew. Traefik discovery is restricted to exact `v3.x.y` patch tags (never jumping to breaking `v4.x`).
+3. **Single workstation download + direct-to-ext4 staging:** Downloads and SHA-256 verifies `k3s-arm64` **once** on your laptop (10× less WAN traffic across the GL.iNet Opal router) and streams directly to `/usr/local/bin/.k3s.new` on ext4 (never touching Ubuntu 26.04's RAM-backed `/tmp` `tmpfs`), preserving `/etc/rancher/k3s/config.yaml` and `k3s-agent.service.env` intact.
+4. **Master first (`pi-10.lan`) with cold WAL-safe SQLite checkpoint:** Stops `k3s` briefly (worker pods keep serving via `containerd-shim`), archives `/var/lib/rancher/k3s/server/{db,token,tls,cred}` + `/etc/rancher/k3s/config.yaml` (plus uncompressed `k3s.prev`) under `umask 077`, streams a SHA-256-verified copy to your workstation, atomically swaps `/usr/local/bin/k3s`, restarts `k3s`, and waits up to 240s for `/readyz == ok` plus bundled `coredns`/`local-path-provisioner` rollouts.
+5. **Workers 1-by-1, staggered >= 60s (`--stagger`):**
+   - **Compute workers (`pi-01`–`pi-08`):** Waits for `coredns` Ready -> drains (`--ignore-daemonsets --delete-emptydir-data --timeout=180s`, no `--force`) -> swaps binary -> waits for `Ready` at target `kubeletVersion` -> uncordons -> sleeps `${STAGGER}`s.
+   - **Infra worker (`pi-09.lan`):** Upgraded last. By default skips `drain` (since single-replica `hostNetwork` Traefik and `metrics-server` are pinned exclusively to `pi-09` and cannot reschedule, `containerd-shim` keeps serving traffic across the agent restart with near-zero ingress downtime; pass `--drain-infra` if you explicitly want to drain it).
+6. **Ecosystem updates (`traefik`, `metrics-server`):** Pre-pulls new container images on `pi-09.lan` (`sudo k3s crictl pull`) before `kubectl apply --dry-run=server` + `apply` to shrink Traefik's `Recreate` ingress blip to ~3–5 seconds. Repo files (`k3s/infra/traefik.yaml`, `k3s/setup-infra.yml`) are synced **only after** live rollouts succeed (pass `--no-repo-sync` to skip; review synced changes with `git diff`).
+7. **Post-upgrade check:** Verifies all nodes `Ready`, retries `kubectl top nodes` (proving `egress-selector-mode: pod` + `metrics-server` end-to-end), and prints `./pi-cluster/status.sh`.
+
+### Checkpoints & Rollback
+Every mutating run creates a `0700` checkpoint outside the repo at `~/.local/share/pi-cluster-k3s-backups/<YYYYMMDD-HHMMSS>/` (with a `latest` symlink) and per-node backups under `/var/backups/k3s-upgrade/<YYYYMMDD-HHMMSS>/` (auto-pruning older checkpoints to keep the last 2).
+
+- **Automatic per-phase rollback:** Enabled by default (`--no-auto-rollback` to disable).
+  - If **master** fails to come up, `k3s` is stopped, post-upgrade `/var/lib/rancher/k3s/server/db/*` (`-wal`/`-shm`) is wiped, and the pre-upgrade SQLite DB, token, TLS certs, `config.yaml`, and prior `k3s` binary are restored before any worker is touched.
+  - If a **worker** fails, it is uncordoned and reverted to `k3s.prev` while remaining workers stay untouched.
+  - If **Traefik** or **`metrics-server`** fails rollout, only that Deployment is rolled back using clean checkpointed manifests (`old-components.yaml` cached for offline rollback)—`state.db` is **never** touched.
+- **Manual full rollback:**
+  ```bash
+  ./pi-cluster/update-k3s.sh --rollback latest
+  # or specify a checkpoint directory explicitly:
+  ./pi-cluster/update-k3s.sh --rollback ~/.local/share/pi-cluster-k3s-backups/<timestamp>
+  ```
+  `--rollback` strictly reverses the upgrade order (`kubectl` -> `metrics-server` -> `traefik` -> upgraded **workers FIRST** staggered >= 60s -> **master + SQLite DB LAST**) so workers never exceed the master's Kubernetes minor version.
+  > **Note on SQLite DB rollback:** Restoring `state.db` reverts Kubernetes API object changes made after the checkpoint timestamp (deployments, secrets, configmaps created/edited afterward). On-disk worker persistent volume data (`/var/lib/rancher/k3s/storage`) is untouched.
+
+---
+
 ## Troubleshooting & Recovery (If `pi-10.lan` Locks Up / Runs Out of Memory)
 
 If `pi-10.lan` ever becomes completely unresponsive to SSH due to a memory spike and `k3s.service` keeps locking it up on boot, you can recover it offline in ~30 seconds without re-flashing the SD card:

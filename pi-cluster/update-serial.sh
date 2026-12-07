@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Runs /usr/local/bin/myupdate.sh serially over SSH with live streaming output.
-# For parallel execution with per-node logs, use ./update-parallel.sh instead.
+# Prefer ./update-parallel.sh for routine cluster updates — it runs all nodes in parallel (much faster) with per-node logs.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_inventory.sh

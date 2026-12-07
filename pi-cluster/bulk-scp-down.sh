@@ -12,6 +12,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_inventory.sh
 source "${SCRIPT_DIR}/_inventory.sh"
 
+print_script_banner "$0" "$@"
+
 load_inventory
 warn_if_no_ssh_agent
 
@@ -36,7 +38,7 @@ for i in "${!NODE_NAMES[@]}"; do
     echo "=== ${node_name} (${node_user}@${node_host}) -> ${node_dir} ==="
 
     # Quote the remote path so remote globs like /path/dir/* expand on the Pi, not locally
-    if scp ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} \
+    if run_cmd scp ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} \
         ${OPTS[@]+"${OPTS[@]}"} \
         "${node_user}@${node_host}:${REMOTE_SRC}" "${node_dir}/"; then
         echo "[OK] ${node_name} -> ${node_dir}/"

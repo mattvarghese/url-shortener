@@ -9,6 +9,14 @@
     confirm_uninstall: false
     undo_hardening: true
   tasks:
+    - name: Print playbook invocation banner
+      ansible.builtin.debug:
+        msg:
+          - "========================================================================"
+          - ">>> ansible-playbook k3s/uninstall-k3s.yml (undo_hardening={{ undo_hardening | bool }}, confirm_uninstall={{ confirm_uninstall | bool }})"
+          - "========================================================================"
+      run_once: true
+
     - name: Prompt for confirmation before uninstalling K3s
       ansible.builtin.pause:
         prompt: |

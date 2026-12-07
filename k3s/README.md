@@ -604,9 +604,9 @@ ansible-playbook k3s/uninstall-k3s.yml -e confirm_uninstall=true
 # Clean up local kubeconfig if you moved k3s/k3s.yaml to ~/.kube/config (not removed automatically)
 rm -f ~/.kube/config
 
-# Verify all nodes returned cleanly to Phase 1 defaults (K3S: none, 894M RAM, swappiness=60, page-cluster=3, swap=0, docker=active)
+# Verify all nodes returned cleanly to Phase 1 defaults (K3S: none, 894M RAM,
+# DOCKER=active, SWAPPINESS=60, PAGE-CLUST=3, SWAP_DEVS=0, GPU_MEM16=no, JOURNALD_CAP=no)
 ./pi-cluster/status.sh
-./pi-cluster/broadcast.sh 'printf "swappiness=%s page-cluster=%s swap=%s docker=%s k3s=%s gpu_mem16=%s journald_cap=%s\n" "$(cat /proc/sys/vm/swappiness)" "$(cat /proc/sys/vm/page-cluster)" "$(swapon --show --noheadings | wc -l)" "$(systemctl is-active -q docker 2>/dev/null && echo active || echo inactive)" "$(systemctl is-active -q k3s 2>/dev/null && echo server || (systemctl is-active -q k3s-agent 2>/dev/null && echo agent || echo none))" "$(grep -q gpu_mem=16 /boot/firmware/config.txt 2>/dev/null && echo yes || echo no)" "$(test -f /etc/systemd/journald.conf.d/k3s-pi.conf && echo yes || echo no)"'
 ```
 
 ---
@@ -666,23 +666,32 @@ ansible-playbook k3s/setup-infra.yml
 ```
 This ensures `pi-09` is labeled and tainted as your dedicated infra/edge node, resolves and deploys the latest stable Traefik bound to ports `80`/`443` on `pi-09.lan`, resolves and deploys Kustomized `metrics-server` atomically pinned to `pi-09`, and waits for both pods to become Ready. *(Optional overrides: `-e traefik_version=<tag>` and/or `-e metrics_server_version=<tag>` in `vX.Y.Z` format.)*
 
-### 5. Verify with `kubectl` and `status.sh`
+### 5. Verify with `status.sh` (and individual `kubectl` commands)
 ```bash
 mkdir -p ~/.kube
 mv k3s/k3s.yaml ~/.kube/config
 chmod 600 ~/.kube/config
 ./pi-cluster/status.sh
-kubectl get nodes
+```
+`./pi-cluster/status.sh` is your one-command end-to-end cluster check (pass `--brief` to skip the live Kubernetes/Traefik/`metrics-server` probes):
+- **Node Health table:** All 10 Pis reachable (`pi-10.lan` as `server:active` with `zram`, `pi-01.lan`–`pi-09.lan` as `agent:active`).
+- **System & Hardening State table:** Confirms `DOCKER=inactive`, `SWAPPINESS=1` on workers (`100` on `pi-10.lan`), `PAGE-CLUST=3` on workers (`0` on `pi-10.lan`), `SWAP_DEVS=0` on workers (`1` on `pi-10.lan`), `GPU_MEM16=yes`, and `JOURNALD_CAP=yes`.
+- **Installed Versions:** Reports live K3s (with skew check), Traefik, `metrics-server`, bundled CoreDNS/`local-path`, and local `kubectl`.
+- **Live Kubernetes, Traefik, and `metrics-server` status:** Automatically runs `kubectl get nodes -o wide`, `kubectl get pods -A -o wide`, Traefik `ingressclass` + `/ping` + `:80`/`:443` probes, and `metrics-server` `APIService` + `kubectl top nodes`/`pods -A` (printing `>> <command>` before each block).
+
+*(For ad-hoc inspection or learning, you can also run the individual `kubectl` commands directly—`./pi-cluster/status.sh` already runs all of these automatically:)*
+```bash
+kubectl get nodes -o wide
 kubectl get pods -A -o wide
 kubectl top nodes
 ```
-`./pi-cluster/status.sh` should report all 10 Pis reachable (`pi-10.lan` as `server:active` with `zram`, `pi-01.lan`–`pi-09.lan` as `agent:active`), all 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` in `kubectl get nodes` (with `pi-09` labeled `infra`; `pi-10` is a pure control-plane server with `disable-agent: true`, so it serves the API without registering as a schedulable node), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
+All 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` (with `pi-09` labeled `infra`; `pi-10` is a pure control-plane server with `disable-agent: true`, so it serves the API without registering as a schedulable node), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
 
 *(If you prefer not to overwrite `~/.kube/config`, run `export KUBECONFIG="$(pwd)/k3s/k3s.yaml"` instead—`install-k3s.yml` already sets `0600` permissions on `k3s/k3s.yaml`.)*
 
-### 5b. Validate Traefik & `metrics-server` directly
+### 5b. Validate Traefik & `metrics-server` directly (reference & deep debugging)
 
-To verify both infra services end-to-end (after initial setup or after running `./pi-cluster/update-k3s.sh`):
+> **Note:** `./pi-cluster/status.sh` already runs the core checks below automatically (`kubectl get ingressclass`, `/ping`, `:80`/`:443` + default TLS cert, `APIService`, `kubectl top nodes`, and `kubectl top pods -A`). Keep these standalone commands handy for learning, targeted debugging, or inspecting pod logs and raw Metrics API JSON:
 
 **Traefik (ingress controller on `pi-09.lan`, ports `80`/`443` via `hostNetwork`):**
 ```bash
@@ -737,11 +746,10 @@ ansible-playbook k3s/uninstall-k3s.yml
 - **Optional flags:**
   - `-e confirm_uninstall=true` — skips the interactive `yes` prompt (useful for unattended/scripted teardowns).
   - `-e undo_hardening=false` — uninstalls K3s, infra pods, and `zram`, while leaving `pre-k3s-hardening.yml` (`gpu_mem=16`, Docker disabled, `journald` cap) in place.
-- **Manual kubeconfig cleanup & rollback verification:** `uninstall-k3s.yml` deletes `k3s/k3s.yaml` automatically, but intentionally does **not** touch `~/.kube/config` in case you manage other clusters there. If you moved `k3s/k3s.yaml` to `~/.kube/config` in Step 5, remove it manually and verify all nodes returned to Phase 1 defaults:
+- **Manual kubeconfig cleanup & rollback verification:** `uninstall-k3s.yml` deletes `k3s/k3s.yaml` automatically, but intentionally does **not** touch `~/.kube/config` in case you manage other clusters there. If you moved `k3s/k3s.yaml` to `~/.kube/config` in Step 5, remove it manually and verify all nodes returned to Phase 1 defaults (`./pi-cluster/status.sh` now checks `DOCKER`, `SWAPPINESS`, `PAGE-CLUST`, `SWAP_DEVS`, `GPU_MEM16`, and `JOURNALD_CAP` automatically):
   ```bash
   rm -f ~/.kube/config
   ./pi-cluster/status.sh
-  ./pi-cluster/broadcast.sh 'printf "swappiness=%s page-cluster=%s swap=%s docker=%s k3s=%s gpu_mem16=%s journald_cap=%s\n" "$(cat /proc/sys/vm/swappiness)" "$(cat /proc/sys/vm/page-cluster)" "$(swapon --show --noheadings | wc -l)" "$(systemctl is-active -q docker 2>/dev/null && echo active || echo inactive)" "$(systemctl is-active -q k3s 2>/dev/null && echo server || (systemctl is-active -q k3s-agent 2>/dev/null && echo agent || echo none))" "$(grep -q gpu_mem=16 /boot/firmware/config.txt 2>/dev/null && echo yes || echo no)" "$(test -f /etc/systemd/journald.conf.d/k3s-pi.conf && echo yes || echo no)"'
   ```
 
 ---
@@ -750,10 +758,11 @@ ansible-playbook k3s/uninstall-k3s.yml
 
 ### 1. Full cluster health table — all 10 Pis including `pi-10.lan` (recommended)
 
-Because `pi-10.lan` runs `disable-agent: true` (no local `kubelet`), `kubectl top nodes` only covers the 9 worker nodes (`pi-01`–`pi-09`). Use `pi-cluster/status.sh` from the repository root for a single-command, zero-sudo, zero-overhead view of **every** node in `hosts.ini` (K3s service state, 1m load, RAM used/total/avail, swap or live `zram` `DATA->COMPR`, CPU temp, and root `/` disk usage) **plus** a compact **Installed Versions** summary (K3s with automatic skew detection, Traefik, `metrics-server`, bundled CoreDNS/`local-path`, and local `kubectl`):
+Because `pi-10.lan` runs `disable-agent: true` (no local `kubelet`), `kubectl top nodes` only covers the 9 worker nodes (`pi-01`–`pi-09`). Use `pi-cluster/status.sh` from the repository root for a single-command, zero-sudo, zero-overhead view of **every** node in `hosts.ini` (K3s service state, 1m load, RAM used/total/avail, swap or live `zram` `DATA->COMPR`, CPU temp, root `/` disk usage, and OS/hardening tuning), **Installed Versions** (K3s with skew detection, Traefik, `metrics-server`, bundled CoreDNS/`local-path`, and local `kubectl`), **and** live K3s / Traefik / `metrics-server` status checks (pass `--brief` to skip the live Kubernetes/Traefik/`metrics-server` probes):
 
 ```bash
-./pi-cluster/status.sh
+./pi-cluster/status.sh          # full cluster health, hardening, versions, & live K8s/Traefik/metrics checks
+./pi-cluster/status.sh --brief  # fast OS health, hardening, & installed versions only
 ```
 
 For deeper ad-hoc OS checks across all nodes:
@@ -769,9 +778,9 @@ For deeper ad-hoc OS checks across all nodes:
 ssh ubuntu@pi-10.lan "free -h && echo '' && zramctl"
 ```
 
-### 2. Kubernetes-level utilization (once `setup-infra.yml` finishes on `pi-09`)
+### 2. Kubernetes-level utilization (standalone commands)
 
-Powered by `metrics-server` running on `pi-09` (wait ~30–60s after rollout for the first scrape):
+Powered by `metrics-server` running on `pi-09` (wait ~30–60s after rollout for the first scrape; note that `./pi-cluster/status.sh` already runs `kubectl top nodes`, `kubectl top pods -A`, and `kubectl get pods -A -o wide` automatically—keep these handy for ad-hoc sorting or watch loops):
 
 ```bash
 # Live CPU and RAM usage across all 9 worker nodes (pi-01..pi-09)

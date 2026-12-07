@@ -7,6 +7,16 @@
     k3s_channel: "stable"
     k3s_version: ""
     k3s_master_addr: "{{ ansible_host | default(inventory_hostname) }}"
+  pre_tasks:
+    - name: Print playbook invocation banner
+      ansible.builtin.debug:
+        msg:
+          - "========================================================================"
+          - ">>> ansible-playbook k3s/install-k3s.yml{% if (k3s_version | length) > 0 %} -e k3s_version={{ k3s_version }}{% elif k3s_channel != 'stable' %} -e k3s_channel={{ k3s_channel }}{% else %} (channel={{ k3s_channel }}){% endif %}"
+          - "========================================================================"
+      run_once: true
+      delegate_to: localhost
+      become: false
   tasks:
     - name: Install systemd-zram-generator for compressed in-RAM swap (zero uSD writes)
       ansible.builtin.apt:
@@ -80,7 +90,7 @@
             - metrics-server
       register: master_cfg
 
-    - name: Install K3s server
+    - name: ">> curl -sfL https://get.k3s.io | sh - (install K3s server)"
       ansible.builtin.shell: |
         set -euo pipefail
         curl -sfL https://get.k3s.io | sh -
@@ -126,6 +136,10 @@
         k3s_installed_version: "{{ k3s_ver_cmd.stdout_lines[0].split()[2] }}"
         k3s_master_endpoint: "{{ k3s_master_addr }}"
 
+    - name: Display installed K3s master version
+      ansible.builtin.debug:
+        msg: ">> Master K3s version: {{ k3s_installed_version }} (endpoint: {{ k3s_master_endpoint }})"
+
     - name: Read node token
       ansible.builtin.slurp:
         src: /var/lib/rancher/k3s/server/node-token
@@ -169,7 +183,7 @@
           {% endif %}
       register: agent_cfg
 
-    - name: Install K3s agent (pinned to master version {{ k3s_installed_version }})
+    - name: ">> curl -sfL https://get.k3s.io | sh - (install K3s agent pinned to {{ k3s_installed_version }})"
       ansible.builtin.shell: |
         set -euo pipefail
         curl -sfL https://get.k3s.io | sh -

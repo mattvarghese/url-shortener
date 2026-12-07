@@ -3,6 +3,16 @@
   hosts: pis
   gather_facts: false
   become: true
+  pre_tasks:
+    - name: Print playbook invocation banner
+      ansible.builtin.debug:
+        msg:
+          - "========================================================================"
+          - ">>> ansible-playbook k3s/pre-k3s-hardening.yml (targets: {{ ansible_play_hosts | length }} host(s))"
+          - "========================================================================"
+      run_once: true
+      delegate_to: localhost
+      become: false
   tasks:
     - name: Ensure memory cgroups are enabled
       ansible.builtin.shell: |

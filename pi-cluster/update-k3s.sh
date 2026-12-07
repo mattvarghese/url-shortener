@@ -2208,6 +2208,7 @@ upgrade_workers() {
         local drained=0
         if [ "$should_drain" -eq 1 ]; then
             log "Draining ${k8s_node} (timeout 180s)..."
+            log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl drain '${k8s_node}' --ignore-daemonsets --delete-emptydir-data --timeout=180s"
             if ! master_ssh "sudo k3s kubectl drain '${k8s_node}' --ignore-daemonsets --delete-emptydir-data --timeout=180s"; then
                 warn "Drain failed on ${k8s_node} (possible AppArmor/Terminating hang or PDB). Uncordoning immediately..."
                 master_ssh "sudo k3s kubectl uncordon '${k8s_node}'" || true
@@ -2251,6 +2252,7 @@ upgrade_workers() {
         fi
 
         if [ "$drained" -eq 1 ]; then
+            log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl uncordon '${k8s_node}'"
             master_ssh "sudo k3s kubectl uncordon '${k8s_node}'"
         fi
 
@@ -2270,6 +2272,7 @@ prepull_image_on_infra() {
     local i
     for i in "${!INFRA_NAMES[@]}"; do
         log "Pre-pulling ${img} on infra node ${INFRA_NAMES[$i]} to minimize Recreate blip..."
+        log_cmd "ssh ${INFRA_NAMES[$i]}: sudo k3s crictl pull '${img}'"
         if ! ssh_run "${INFRA_USERS[$i]}" "${INFRA_HOSTS[$i]}" "sudo k3s crictl pull '${img}'"; then
             warn "Pre-pull of ${img} on ${INFRA_NAMES[$i]} failed; kubelet will attempt pull on apply."
         fi
@@ -2287,6 +2290,7 @@ upgrade_traefik() {
     update_traefik_manifest_file "$TRAEFIK_MANIFEST" "$rendered" "$TARGET_TRAEFIK_TAG"
 
     log "Validating Traefik manifest via server-side dry-run..."
+    log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl apply --dry-run=server -f -"
     master_ssh_stdin "sudo k3s kubectl apply --dry-run=server -f -" < "$rendered"
 
     # Persist CKPT_TRAEFIK_UPGRADED=1 BEFORE live apply
@@ -2294,7 +2298,9 @@ upgrade_traefik() {
     save_checkpoint_env
 
     log "Applying Traefik ${TARGET_TRAEFIK_TAG} and waiting for rollout (timeout 420s)..."
+    log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl apply -f -"
     master_ssh_stdin "sudo k3s kubectl apply -f -" < "$rendered"
+    log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl rollout status deployment/traefik -n traefik --timeout=420s"
     if ! master_ssh "sudo k3s kubectl rollout status deployment/traefik -n traefik --timeout=420s"; then
         warn "Traefik rollout failed!"
         if [ "$AUTO_ROLLBACK" -eq 1 ]; then
@@ -2334,6 +2340,7 @@ upgrade_metrics_server() {
     fi
 
     log "Validating Kustomized metrics-server via server-side dry-run..."
+    log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl apply --dry-run=server -k '${remote_ms}'"
     if ! master_ssh "sudo k3s kubectl apply --dry-run=server -k '${remote_ms}'"; then
         master_ssh "sudo rm -rf '${remote_ms}'" || true
         die "metrics-server ${TARGET_MS_VER} failed server-side dry-run against k3s/infra/metrics-server-patch.yaml. No changes applied."
@@ -2344,9 +2351,11 @@ upgrade_metrics_server() {
     save_checkpoint_env
 
     log "Applying Kustomized metrics-server ${TARGET_MS_VER} (timeout 420s)..."
+    log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl apply -k '${remote_ms}'"
     master_ssh "sudo k3s kubectl apply -k '${remote_ms}'"
     master_ssh "sudo rm -rf '${remote_ms}'" || true
 
+    log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl rollout status deployment/metrics-server -n kube-system --timeout=420s"
     if ! master_ssh "sudo k3s kubectl rollout status deployment/metrics-server -n kube-system --timeout=420s"; then
         warn "metrics-server rollout failed!"
         if [ "$AUTO_ROLLBACK" -eq 1 ]; then
@@ -2381,7 +2390,7 @@ upgrade_kubectl() {
     CKPT_KUBECTL_UPGRADED="1"
     save_checkpoint_env
 
-    sudo install -o root -g root -m 0755 "${STAGE_DIR}/kubectl" "$KUBECTL_BIN_PATH"
+    run_cmd sudo install -o root -g root -m 0755 "${STAGE_DIR}/kubectl" "$KUBECTL_BIN_PATH"
     local installed_ver
     installed_ver="$(parse_kubectl_client_version_json <<<"$("$KUBECTL_BIN_PATH" version --client -o json)")"
     if [ "$installed_ver" != "$TARGET_KUBECTL_VER" ]; then
@@ -2401,10 +2410,12 @@ upgrade_kubectl() {
 # ---------------------------------------------------------------------------
 post_upgrade_verify() {
     log "=== Phase 5: End-to-End Cluster Verification ==="
+    log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl get nodes -o wide"
     master_ssh "sudo k3s kubectl get nodes -o wide"
 
     if master_ssh "sudo k3s kubectl get deployment metrics-server -n kube-system >/dev/null 2>&1"; then
         log "Verifying end-to-end metrics-server + egress-selector-mode: pod ('kubectl top nodes', up to 90s)..."
+        log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl top nodes"
         local elapsed=0 top_ok=0
         while [ "$elapsed" -lt 90 ]; do
             if master_ssh "sudo k3s kubectl top nodes" 2>/dev/null; then
@@ -2588,6 +2599,7 @@ run_rollback_mode() {
     fi
 
     log "Rollback complete. Verifying nodes:"
+    log_cmd "ssh ${MASTER_NAME}: sudo k3s kubectl get nodes -o wide"
     master_ssh "sudo k3s kubectl get nodes -o wide"
     if [ -x "${SCRIPT_DIR}/status.sh" ]; then
         echo ""
@@ -2603,6 +2615,7 @@ main() {
 
     # shellcheck source=_inventory.sh
     source "${SCRIPT_DIR}/_inventory.sh"
+    print_script_banner "$0" "$@"
     load_k3s_groups
     check_local_tools
     warn_if_no_ssh_agent

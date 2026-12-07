@@ -35,10 +35,9 @@ Confirm all 10 Pis return `pong` before starting.
    rm -f ~/.kube/config
    ```
 
-3. Verify all 10 Pis are back to clean Phase 1 defaults (`K3S: none`, `894M` RAM, `swappiness=60`, `page-cluster=3`, `swap=0`, `docker=active`, `gpu_mem16=no`, `journald_cap=no`, and `K3s: not installed` in the Installed Versions block):
+3. Verify all 10 Pis are back to clean Phase 1 defaults (`./pi-cluster/status.sh` reports `K3S: none`, `894M` RAM, `DOCKER=active`, `SWAPPINESS=60`, `PAGE-CLUST=3`, `SWAP_DEVS=0`, `GPU_MEM16=no`, `JOURNALD_CAP=no`, and `K3s: not installed`):
    ```bash
    ./pi-cluster/status.sh
-   ./pi-cluster/broadcast.sh 'printf "swappiness=%s page-cluster=%s swap=%s docker=%s k3s=%s gpu_mem16=%s journald_cap=%s\n" "$(cat /proc/sys/vm/swappiness)" "$(cat /proc/sys/vm/page-cluster)" "$(swapon --show --noheadings | wc -l)" "$(systemctl is-active -q docker 2>/dev/null && echo active || echo inactive)" "$(systemctl is-active -q k3s 2>/dev/null && echo server || (systemctl is-active -q k3s-agent 2>/dev/null && echo agent || echo none))" "$(grep -q gpu_mem=16 /boot/firmware/config.txt 2>/dev/null && echo yes || echo no)" "$(test -f /etc/systemd/journald.conf.d/k3s-pi.conf && echo yes || echo no)"'
    ```
 
 ---
@@ -104,15 +103,11 @@ rm -f kubectl kubectl.sha256
 ### 2d. Verify the older-version baseline
 ```bash
 ./pi-cluster/status.sh
-kubectl get nodes -o wide
-kubectl get pods -A -o wide
-ssh ubuntu@pi-09.lan 'curl -fsS -i http://127.0.0.1:8080/ping'
-curl -sS -i http://pi-09.lan/
-kubectl top nodes
 ```
-Confirm:
-- `./pi-cluster/status.sh` shows **10/10 reachable** (`pi-10.lan` `server:active` with `zram`, `pi-01`–`pi-09` `agent:active`) AND the **Installed Versions** block matches `OLD_K3S_VER`, `OLD_TRAEFIK_VER`, `OLD_MS_VER`, and `OLD_KUBECTL_VER` with zero skew.
-- `pi-09.lan` `/ping` returns `200 OK`, `http://pi-09.lan/` returns `404 page not found`, and `kubectl top nodes` returns live CPU/RAM after ~30–60s.
+Confirm in the `status.sh` output (which now covers node health, hardening state, installed versions, `kubectl get nodes/pods`, Traefik `ingressclass` + `/ping` + `:80`/`:443`, and `metrics-server` `APIService` + `kubectl top`):
+- **10/10 reachable** (`pi-10.lan` `server:active` with `zram`, `pi-01`–`pi-09` `agent:active`) and hardened (`DOCKER=inactive`, `GPU_MEM16=yes`, `JOURNALD_CAP=yes`).
+- **Installed Versions** matches `OLD_K3S_VER`, `OLD_TRAEFIK_VER`, `OLD_MS_VER`, and `OLD_KUBECTL_VER` with zero skew.
+- All 9 workers are `Ready`, Traefik `/ping` returns `200 OK` + `:80`/`:443` return `404` (`TRAEFIK DEFAULT CERT`), `metrics-server` `APIService` is `AVAILABLE = True`, and `kubectl top nodes` returns live CPU/RAM (allow ~30–60s after start if `kubectl top` is still warming up).
 
 ---
 
@@ -137,29 +132,13 @@ Walk through the interactive prompts:
 4. *(Wall time: expect ~15–20 minutes while `pi-10.lan` takes a cold WAL-safe SQLite checkpoint and upgrades first, followed by all 9 workers 1-by-1 staggered 60s apart, then pre-pulled Traefik & `metrics-server` rollouts, then workstation `kubectl`.)*
 
 ### 3c. Validate everything after the upgrade
+*(Note: `update-k3s.sh` already ran `./pi-cluster/status.sh` at the end of Phase 5, covering node health, hardening, versions, `kubectl get nodes/pods`, Traefik `/ping` + `:80`/`:443`, and `metrics-server` `APIService` + `kubectl top`. Run these follow-up checks for logs, raw Metrics API, git cleanliness, and idempotency:)*
 ```bash
-# 1. Confirm live versions & 10/10 cluster health
-./pi-cluster/status.sh
-kubectl get nodes -o wide
-kubectl get pods -A -o wide
-
-# 2. Validate Traefik directly (internal /ping + LAN :80/:443 + default TLS cert + logs)
-kubectl -n traefik get deploy,pods -o wide
-kubectl get ingressclass
-ssh ubuntu@pi-09.lan 'curl -fsS -i http://127.0.0.1:8080/ping'
-curl -sS -i http://pi-09.lan/
-curl -skS -i https://pi-09.lan/
-curl -skv https://pi-09.lan/ 2>&1 | grep -E 'subject:|< HTTP/'
+# 1. Optional deep checks (Traefik startup logs & raw Metrics API JSON)
 kubectl -n traefik logs deploy/traefik --tail=20
-
-# 3. Validate metrics-server directly (APIService + raw metrics API + kubectl top)
-kubectl -n kube-system get deploy,pods -l k8s-app=metrics-server -o wide
-kubectl get apiservice v1beta1.metrics.k8s.io
 kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes | python3 -m json.tool | head -n 30
-kubectl top nodes
-kubectl top pods -A
 
-# 4. Confirm zero tracked git drift, idempotent setup-infra re-run, and everything up-to-date
+# 2. Confirm zero tracked git drift, idempotent setup-infra re-run, and everything up-to-date
 git status --short
 ansible-playbook k3s/setup-infra.yml
 ./pi-cluster/update-k3s.sh --check
@@ -178,11 +157,10 @@ Confirm:
    ansible-playbook k3s/uninstall-k3s.yml
    ```
 
-2. Clean up local kubeconfig and verify all 10 Pis returned to Phase 1 defaults:
+2. Clean up local kubeconfig and verify all 10 Pis returned to Phase 1 defaults (`K3S: none`, `894M` RAM, `DOCKER=active`, `SWAPPINESS=60`, `PAGE-CLUST=3`, `SWAP_DEVS=0`, `GPU_MEM16=no`, `JOURNALD_CAP=no`):
    ```bash
    rm -f ~/.kube/config
    ./pi-cluster/status.sh
-   ./pi-cluster/broadcast.sh 'printf "swappiness=%s page-cluster=%s swap=%s docker=%s k3s=%s gpu_mem16=%s journald_cap=%s\n" "$(cat /proc/sys/vm/swappiness)" "$(cat /proc/sys/vm/page-cluster)" "$(swapon --show --noheadings | wc -l)" "$(systemctl is-active -q docker 2>/dev/null && echo active || echo inactive)" "$(systemctl is-active -q k3s 2>/dev/null && echo server || (systemctl is-active -q k3s-agent 2>/dev/null && echo agent || echo none))" "$(grep -q gpu_mem=16 /boot/firmware/config.txt 2>/dev/null && echo yes || echo no)" "$(test -f /etc/systemd/journald.conf.d/k3s-pi.conf && echo yes || echo no)"'
    ```
 
 ---
@@ -204,26 +182,10 @@ Confirm:
    ```
    *(Workstation `kubectl` is already at latest stable from Stage 3; on a brand-new workstation, install it with the `stable.txt` snippet in [`k3s/README.md`](README.md).)*
 
-3. Final end-to-end verification:
+3. Final end-to-end verification (`status.sh` runs node health, hardening state, installed versions, `kubectl get nodes/pods`, Traefik `ingressclass`/`/ping`/`:80`/`:443`, and `metrics-server` `APIService`/`kubectl top` automatically):
    ```bash
-   # Cluster health & installed versions
    ./pi-cluster/status.sh
-   kubectl get nodes -o wide
-   kubectl get pods -A -o wide
-
-   # Direct Traefik validation
-   kubectl get ingressclass
-   ssh ubuntu@pi-09.lan 'curl -fsS -i http://127.0.0.1:8080/ping'
-   curl -sS -i http://pi-09.lan/
-   curl -skv https://pi-09.lan/ 2>&1 | grep -E 'subject:|< HTTP/'
-
-   # Direct metrics-server validation
-   kubectl get apiservice v1beta1.metrics.k8s.io
-   kubectl top nodes
-   kubectl top pods -A
-
-   # Confirm everything matches latest stable and git tree is clean
    ./pi-cluster/update-k3s.sh --check
    git status --short
    ```
-   All 10 Pis should be reachable (`pi-10.lan` `server:active` with `zram`, `pi-01`–`pi-09` `agent:active`), all 9 workers `Ready` with zero version skew, Traefik & `metrics-server` healthy on `pi-09.lan`, `./pi-cluster/update-k3s.sh --check` showing all 4 components `up-to-date`, and `git status --short` completely clean.
+   All 10 Pis should be reachable (`pi-10.lan` `server:active` with `zram`, `pi-01`–`pi-09` `agent:active`), hardened (`DOCKER=inactive`, `GPU_MEM16=yes`, `JOURNALD_CAP=yes`), all 9 workers `Ready` with zero version skew, Traefik & `metrics-server` healthy on `pi-09.lan`, `./pi-cluster/update-k3s.sh --check` showing all 4 components `up-to-date`, and `git status --short` completely clean.

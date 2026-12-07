@@ -20,6 +20,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_inventory.sh
 source "${SCRIPT_DIR}/_inventory.sh"
 
+print_script_banner "$0" "$@"
+
 load_inventory
 warn_if_no_ssh_agent
 
@@ -43,6 +45,7 @@ for i in "${!NODE_NAMES[@]}"; do
     echo ""
 
     rc=0
+    log_cmd ssh "${node_user}@${node_host}" "$REMOTE_COMMAND"
     ssh ${TTY_OPTS[@]+"${TTY_OPTS[@]}"} \
         ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} \
         "${node_user}@${node_host}" "$REMOTE_COMMAND" || rc=$?

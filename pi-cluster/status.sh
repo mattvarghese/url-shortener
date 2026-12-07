@@ -2,14 +2,28 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [-h|--help]"
-    echo "Display live OS, K3s health, and installed component versions across every node in hosts.ini [pis]"
-    echo "(including agentless control-plane nodes excluded from 'kubectl top nodes')."
+    echo "Usage: $0 [-b|--brief] [-h|--help]"
+    echo "Display live OS health, system/hardening state, installed component versions,"
+    echo "and (when K3s is running) live Kubernetes, Traefik, and metrics-server status"
+    echo "across every node in hosts.ini [pis]."
+    echo ""
+    echo "Options:"
+    echo "  -b, --brief   Show only node health, hardening state, and installed versions"
+    echo "                (skip live kubectl / Traefik / metrics-server checks)"
+    echo "  -h, --help    Show this help message"
+    echo ""
     echo "Requires no sudo and no extra packages on the Pis."
 }
 
+ORIG_ARGS=("$@")
+BRIEF=0
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -b|--brief)
+            BRIEF=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -25,6 +39,8 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_inventory.sh
 source "${SCRIPT_DIR}/_inventory.sh"
+
+print_script_banner "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
 
 load_inventory
 warn_if_no_ssh_agent
@@ -63,8 +79,48 @@ if command -v k3s >/dev/null 2>&1; then
     k3s_ver="$(k3s --version 2>/dev/null | awk '\''NR==1 {print $3}'\'' || true)"
     k3s_ver="${k3s_ver:-"-"}"
 fi
-printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$k3s" "$load" "$ram" "$swap" "$temp" "$disk" "$k3s_ver"
+swappiness="$(cat /proc/sys/vm/swappiness 2>/dev/null || echo N/A)"
+page_cluster="$(cat /proc/sys/vm/page-cluster 2>/dev/null || echo N/A)"
+swap_devs="$(swapon --show --noheadings 2>/dev/null | wc -l | tr -d '\'' '\'' || echo 0)"
+docker="$(systemctl is-active -q docker 2>/dev/null && echo active || echo inactive)"
+gpu_mem16="$(grep -qE '\''^[[:space:]]*gpu_mem=16([[:space:]]|$)'\'' /boot/firmware/config.txt 2>/dev/null && echo yes || echo no)"
+journald_cap="$(test -f /etc/systemd/journald.conf.d/k3s-pi.conf && echo yes || echo no)"
+printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+    "$k3s" "$load" "$ram" "$swap" "$temp" "$disk" "$k3s_ver" \
+    "$swappiness" "$page_cluster" "$swap_devs" "$docker" "$gpu_mem16" "$journald_cap"
 '
+
+format_tsv_table() {
+    awk -F'\t' '
+    {
+        rows[NR] = $0
+        for (c = 1; c <= NF; c++) {
+            if (length($c) > w[c]) w[c] = length($c)
+        }
+        if (NF > maxc) maxc = NF
+    }
+    END {
+        for (r = 1; r <= NR; r++) {
+            n = split(rows[r], f, "\t")
+            for (c = 1; c <= maxc; c++) {
+                val = (c <= n ? f[c] : "")
+                if (c < maxc) printf "%-*s  ", w[c], val
+                else printf "%s\n", val
+            }
+            if (r == 1) {
+                for (c = 1; c <= maxc; c++) {
+                    sep = ""
+                    for (k = 1; k <= w[c]; k++) sep = sep "-"
+                    if (c < maxc) printf "%s  ", sep
+                    else printf "%s\n", sep
+                }
+            }
+        }
+    }
+    '
+}
+
+log_cmd "ssh (parallel across ${#NODE_NAMES[@]} nodes): probe OS, K3s, and system tuning metrics"
 
 pids=()
 for i in "${!NODE_NAMES[@]}"; do
@@ -72,6 +128,7 @@ for i in "${!NODE_NAMES[@]}"; do
     node_host="${NODE_HOSTS[$i]}"
     node_user="${NODE_USERS[$i]}"
     out_file="${TMP_DIR}/${i}.out"
+    sys_file="${TMP_DIR}/${i}.sys"
     ver_file="${TMP_DIR}/${i}.ver"
 
     (
@@ -82,14 +139,19 @@ for i in "${!NODE_NAMES[@]}"; do
         rc=$?
         row="${row##*$'\n'}"
         if [ "$rc" -eq 0 ] && [ -n "$row" ]; then
-            IFS=$'\t' read -r f_k3s f_load f_ram f_swap f_temp f_disk f_k3s_ver <<< "$row"
-            # Keep node table strictly 7 columns; store version metadata separately
+            IFS=$'\t' read -r f_k3s f_load f_ram f_swap f_temp f_disk f_k3s_ver \
+                f_swappiness f_page_cluster f_swap_devs f_docker f_gpu16 f_jcap <<< "$row"
+            # Keep node health table strictly 7 columns; store system & version metadata separately
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
                 "$node_name" "$f_k3s" "$f_load" "$f_ram" "$f_swap" "$f_temp" "$f_disk" > "$out_file"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$node_name" "${f_docker:--}" "${f_swappiness:--}" "${f_page_cluster:--}" \
+                "${f_swap_devs:--}" "${f_gpu16:--}" "${f_jcap:--}" > "$sys_file"
             printf '%s\t%s\t%s\n' "$node_name" "$f_k3s" "${f_k3s_ver:--}" > "$ver_file"
             exit 0
         else
             printf '%s\tUNREACHABLE\t-\t-\t-\t-\t-\n' "$node_name" > "$out_file"
+            printf '%s\tUNREACHABLE\t-\t-\t-\t-\t-\n' "$node_name" > "$sys_file"
             exit 1
         fi
     ) &
@@ -108,39 +170,38 @@ done
     for i in "${!NODE_NAMES[@]}"; do
         cat "${TMP_DIR}/${i}.out"
     done
-} | awk -F'\t' '
+} | format_tsv_table
+
+reachable=$(( ${#NODE_NAMES[@]} - failures ))
+echo ""
+if [ "$failures" -eq 0 ]; then
+    echo "Nodes: ${reachable}/${#NODE_NAMES[@]} reachable"
+else
+    echo "Nodes: ${reachable}/${#NODE_NAMES[@]} reachable (${failures} unreachable)" >&2
+fi
+
+echo ""
+echo "System & Hardening State:"
 {
-    rows[NR] = $0
-    for (c = 1; c <= NF; c++) {
-        if (length($c) > w[c]) w[c] = length($c)
-    }
-    if (NF > maxc) maxc = NF
-}
-END {
-    for (r = 1; r <= NR; r++) {
-        n = split(rows[r], f, "\t")
-        for (c = 1; c <= maxc; c++) {
-            val = (c <= n ? f[c] : "")
-            if (c < maxc) printf "%-*s  ", w[c], val
-            else printf "%s\n", val
-        }
-        if (r == 1) {
-            for (c = 1; c <= maxc; c++) {
-                sep = ""
-                for (k = 1; k <= w[c]; k++) sep = sep "-"
-                if (c < maxc) printf "%s  ", sep
-                else printf "%s\n", sep
-            }
-        }
-    }
-}
-'
+    printf 'NODE\tDOCKER\tSWAPPINESS\tPAGE-CLUST\tSWAP_DEVS\tGPU_MEM16\tJOURNALD_CAP\n'
+    for i in "${!NODE_NAMES[@]}"; do
+        cat "${TMP_DIR}/${i}.sys"
+    done
+} | format_tsv_table
+
+# Populated by print_installed_versions for reuse by print_k3s_ecosystem_status
+K3S_SERVER_ACTIVE=0
+KCTL_BIN=""
+KCTL_ARGS=()
+CLUSTER_API_OK=0
+TRAEFIK_INSTALLED=0
+METRICS_SERVER_INSTALLED=0
 
 # ---------------------------------------------------------------------------
 # Compact Installed Versions Summary (zero sudo, zero python3, bounded <=5s)
 # ---------------------------------------------------------------------------
 print_installed_versions() {
-    local srv_ver="" srv_cnt=0 agt_cnt=0 server_active=0
+    local srv_ver="" srv_cnt=0 agt_cnt=0
     local k3s_nodes=() k3s_vers=()
     local i vf n role ver
     for i in "${!NODE_NAMES[@]}"; do
@@ -149,7 +210,7 @@ print_installed_versions() {
         IFS=$'\t' read -r n role ver < "$vf"
         if [[ "$role" == server:* ]]; then
             srv_cnt=$((srv_cnt + 1))
-            [ "$role" = "server:active" ] && server_active=1
+            [ "$role" = "server:active" ] && K3S_SERVER_ACTIVE=1
             [ -n "$ver" ] && [ "$ver" != "-" ] && srv_ver="$ver"
             if [ -n "$ver" ] && [ "$ver" != "-" ]; then
                 k3s_nodes+=("$n")
@@ -183,17 +244,16 @@ print_installed_versions() {
         fi
     fi
 
-    local kctl_bin="" kctl_ver="not installed"
-    kctl_bin="$(command -v kubectl || true)"
-    if [ -n "$kctl_bin" ]; then
-        kctl_ver="$("$kctl_bin" version --client -o json 2>/dev/null \
+    local kctl_ver="not installed"
+    KCTL_BIN="$(command -v kubectl || true)"
+    if [ -n "$KCTL_BIN" ]; then
+        kctl_ver="$("$KCTL_BIN" version --client -o json 2>/dev/null \
             | sed -n 's/.*"gitVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
             | awk 'NR==1 {print}' || true)"
         kctl_ver="${kctl_ver:-unknown}"
     fi
 
-    if [ "$server_active" -eq 1 ] && [ -n "$kctl_bin" ]; then
-        local kctl_args=()
+    if [ "$K3S_SERVER_ACTIVE" -eq 1 ] && [ -n "$KCTL_BIN" ]; then
         local have_cfg=1
         if [ -n "${KUBECONFIG:-}" ]; then
             # Honor KUBECONFIG natively (supports colon-separated paths)
@@ -201,7 +261,7 @@ print_installed_versions() {
         elif [ -r "${HOME}/.kube/config" ]; then
             :
         elif [ -r "${SCRIPT_DIR}/../k3s/k3s.yaml" ]; then
-            kctl_args=(--kubeconfig "${SCRIPT_DIR}/../k3s/k3s.yaml")
+            KCTL_ARGS=(--kubeconfig "${SCRIPT_DIR}/../k3s/k3s.yaml")
         else
             have_cfg=0
         fi
@@ -212,10 +272,11 @@ print_installed_versions() {
             local deps_out=""
             local timeout_prefix=()
             command -v timeout >/dev/null 2>&1 && timeout_prefix=(timeout 5)
-            if deps_out="$(${timeout_prefix[@]+"${timeout_prefix[@]}"} "$kctl_bin" ${kctl_args[@]+"${kctl_args[@]}"} \
+            if deps_out="$(${timeout_prefix[@]+"${timeout_prefix[@]}"} "$KCTL_BIN" ${KCTL_ARGS[@]+"${KCTL_ARGS[@]}"} \
                 get deployment -A --request-timeout=3s \
                 -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}={.spec.template.spec.containers[0].image}{"\n"}{end}' \
                 2>/dev/null)"; then
+                CLUSTER_API_OK=1
                 local traefik_ver="not installed" ms_ver="not installed"
                 local coredns_ver="" localpath_ver=""
                 local line dep img tag
@@ -230,8 +291,14 @@ print_installed_versions() {
                         tag="${img:+latest}"
                     fi
                     case "$dep" in
-                        traefik/traefik) traefik_ver="$tag" ;;
-                        kube-system/metrics-server) ms_ver="$tag" ;;
+                        traefik/traefik)
+                            traefik_ver="$tag"
+                            TRAEFIK_INSTALLED=1
+                            ;;
+                        kube-system/metrics-server)
+                            ms_ver="$tag"
+                            METRICS_SERVER_INSTALLED=1
+                            ;;
                         kube-system/coredns) coredns_ver="$tag" ;;
                         kube-system/local-path-provisioner) localpath_ver="$tag" ;;
                     esac
@@ -246,22 +313,120 @@ print_installed_versions() {
                 echo "  Cluster add-ons: unavailable (cluster API unreachable)"
             fi
         fi
-    elif [ "$server_active" -eq 1 ]; then
+    elif [ "$K3S_SERVER_ACTIVE" -eq 1 ]; then
         echo "  Cluster add-ons: unavailable (kubectl not installed)"
     fi
 
-    echo "  kubectl:         ${kctl_ver}"
+    echo "  kubectl (local): ${kctl_ver}"
 }
 
-reachable=$(( ${#NODE_NAMES[@]} - failures ))
-echo ""
-if [ "$failures" -eq 0 ]; then
-    echo "Nodes: ${reachable}/${#NODE_NAMES[@]} reachable"
-else
-    echo "Nodes: ${reachable}/${#NODE_NAMES[@]} reachable (${failures} unreachable)" >&2
-fi
+# Read [k3s_infra] node names from hosts.ini without failing if section is absent
+list_infra_nodes() {
+    awk '
+        function trim(s) {
+            sub(/^[[:space:]]+/, "", s)
+            sub(/[[:space:]]+$/, "", s)
+            return s
+        }
+        {
+            sub(/\r$/, "")
+            sub(/[[:space:]]*[#;].*$/, "")
+            line = trim($0)
+            if (line == "") next
+            if (line ~ /^\[.*\]$/) {
+                section = trim(substr(line, 2, length(line) - 2))
+                next
+            }
+            if (section == "k3s_infra") {
+                split(line, toks, /[[:space:]]+/)
+                if (toks[1] != "") print toks[1]
+            }
+        }
+    ' "$INVENTORY"
+}
+
+run_kctl_logged() {
+    local timeout_prefix=()
+    command -v timeout >/dev/null 2>&1 && timeout_prefix=(timeout 8)
+    log_cmd kubectl ${KCTL_ARGS[@]+"${KCTL_ARGS[@]}"} "$@"
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} "$KCTL_BIN" ${KCTL_ARGS[@]+"${KCTL_ARGS[@]}"} \
+        "$@" --request-timeout=5s
+}
+
+# ---------------------------------------------------------------------------
+# Live Kubernetes, Traefik, and metrics-server Status (when K3s API is up)
+# ---------------------------------------------------------------------------
+print_k3s_ecosystem_status() {
+    if [ "$BRIEF" -eq 1 ] || [ "$K3S_SERVER_ACTIVE" -ne 1 ] || [ "$CLUSTER_API_OK" -ne 1 ]; then
+        return 0
+    fi
+
+    echo ""
+    echo "--- K3s Cluster Status ---"
+    run_kctl_logged get nodes -o wide || echo "[WARN] kubectl get nodes failed"
+    echo ""
+    run_kctl_logged get pods -A -o wide || echo "[WARN] kubectl get pods failed"
+
+    if [ "$TRAEFIK_INSTALLED" -eq 1 ]; then
+        echo ""
+        echo "--- Traefik Status ---"
+        run_kctl_logged get ingressclass || echo "[WARN] kubectl get ingressclass failed"
+
+        local infra_name i infra_host infra_user ping_out http_code tls_out
+        while IFS= read -r infra_name; do
+            [ -n "$infra_name" ] || continue
+            infra_host="$infra_name"
+            infra_user="$DEFAULT_USER"
+            for i in "${!NODE_NAMES[@]}"; do
+                if [ "${NODE_NAMES[$i]}" = "$infra_name" ]; then
+                    infra_host="${NODE_HOSTS[$i]}"
+                    infra_user="${NODE_USERS[$i]}"
+                    break
+                fi
+            done
+
+            echo ""
+            log_cmd ssh "${infra_user}@${infra_host}" 'curl -fsS -i --max-time 5 http://127.0.0.1:8080/ping'
+            if ping_out="$(ssh -n -o BatchMode=yes -o ConnectTimeout=5 \
+                ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} \
+                "${infra_user}@${infra_host}" \
+                'curl -fsS -i --max-time 5 http://127.0.0.1:8080/ping' 2>/dev/null)"; then
+                printf '%s\n' "$ping_out" | awk '{sub(/\r$/, ""); if (NR==1 || /^[[:space:]]*OK[[:space:]]*$/) print}'
+            else
+                echo "[WARN] Traefik /ping probe failed on ${infra_name}"
+            fi
+
+            if command -v curl >/dev/null 2>&1; then
+                log_cmd curl -sS -o /dev/null -w 'HTTP %{http_code}\n' --max-time 5 "http://${infra_host}/"
+                if http_code="$(curl -sS -o /dev/null -w 'HTTP %{http_code}' --max-time 5 "http://${infra_host}/" 2>/dev/null)"; then
+                    echo "${http_code}"
+                else
+                    echo "[WARN] Traefik HTTP :80 probe failed on ${infra_host}"
+                fi
+
+                log_cmd "curl -skv --max-time 5 https://${infra_host}/ 2>&1 | grep -E 'subject:|< HTTP/'"
+                if tls_out="$(curl -skv --max-time 5 "https://${infra_host}/" 2>&1 | grep -E 'subject:|< HTTP/')"; then
+                    printf '%s\n' "$tls_out"
+                else
+                    echo "[WARN] Traefik HTTPS :443 probe failed on ${infra_host}"
+                fi
+            fi
+        done < <(list_infra_nodes)
+    fi
+
+    if [ "$METRICS_SERVER_INSTALLED" -eq 1 ]; then
+        echo ""
+        echo "--- metrics-server Status ---"
+        run_kctl_logged get apiservice v1beta1.metrics.k8s.io || echo "[WARN] kubectl get apiservice failed"
+        echo ""
+        run_kctl_logged top nodes || echo "[WARN] kubectl top nodes not ready yet (metrics-server may still be warming up)"
+        echo ""
+        run_kctl_logged top pods -A || echo "[WARN] kubectl top pods not ready yet (metrics-server may still be warming up)"
+    fi
+}
 
 print_installed_versions
+print_k3s_ecosystem_status
 
 if [ "$failures" -gt 0 ]; then
     exit 1

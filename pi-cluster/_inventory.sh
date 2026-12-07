@@ -292,3 +292,46 @@ warn_if_no_ssh_agent() {
         echo "------------------------------------------------" >&2
     fi
 }
+
+_format_cmd_args() {
+    local out="" arg q
+    for arg in "$@"; do
+        if [[ -z "$arg" ]]; then
+            q="''"
+        elif [[ "$arg" =~ ^[A-Za-z0-9._/:=@+-]+$ ]]; then
+            q="$arg"
+        elif [[ "$arg" != *"'"* ]]; then
+            q="'${arg}'"
+        else
+            printf -v q '%q' "$arg"
+        fi
+        out="${out:+${out} }${q}"
+    done
+    printf '%s' "$out"
+}
+
+print_script_banner() {
+    if [ "${PI_CLUSTER_NO_BANNER:-0}" = "1" ]; then
+        return 0
+    fi
+    local cmd_str
+    cmd_str="$(_format_cmd_args "$@")"
+    echo "========================================================================"
+    echo ">>> ${cmd_str}  [$(date '+%Y-%m-%d %H:%M:%S')]"
+    echo "========================================================================"
+}
+
+log_cmd() {
+    if [ "$#" -eq 1 ]; then
+        echo ">> $1"
+    else
+        local cmd_str
+        cmd_str="$(_format_cmd_args "$@")"
+        echo ">> ${cmd_str}"
+    fi
+}
+
+run_cmd() {
+    log_cmd "$@"
+    "$@"
+}

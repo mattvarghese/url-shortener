@@ -12,6 +12,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_inventory.sh
 source "${SCRIPT_DIR}/_inventory.sh"
 
+print_script_banner "$0" "$@"
+
 load_inventory
 warn_if_no_ssh_agent
 
@@ -25,7 +27,7 @@ for i in "${!NODE_NAMES[@]}"; do
     node_user="${NODE_USERS[$i]}"
 
     echo "=== ${node_name} (${node_user}@${node_host}) ==="
-    if scp ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} "${ARGS[@]}" "${node_user}@${node_host}:${DEST}"; then
+    if run_cmd scp ${SSH_KEY_OPTS[@]+"${SSH_KEY_OPTS[@]}"} "${ARGS[@]}" "${node_user}@${node_host}:${DEST}"; then
         echo "[OK] ${node_name}:${DEST}"
     else
         echo "[ERR] ${node_name}:${DEST}" >&2

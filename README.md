@@ -26,7 +26,7 @@ Sets up the physical network, flashes Ubuntu 26.04 Server (`arm64`) onto a base 
 - **Cluster utility scripts** (all read [`hosts.ini`](hosts.ini) dynamically via shared helper `pi-cluster/_inventory.sh`, respecting `[all:vars]` `ansible_user`, `ansible_ssh_private_key_file`, and per-host `ansible_host`/`ansible_user` overrides):
   - `pi-cluster/broadcast.sh <cmd>` — run a command across all Pis in parallel via Ansible.
   - `pi-cluster/serialcast.sh <cmd>` — run a command serially over SSH with live streaming output.
-  - `pi-cluster/status.sh` — display a live OS & K3s health table across all Pis (including agentless control-plane nodes) plus an Installed Versions summary (K3s, Traefik, `metrics-server`, bundled add-ons, and local `kubectl`).
+  - `pi-cluster/status.sh [--brief]` — display live OS health, system/hardening state (Docker, sysctls, swap, `gpu_mem=16`, `journald` cap), installed component versions (K3s, Traefik, `metrics-server`, bundled add-ons, `kubectl`), and live K3s/Traefik/`metrics-server` status checks across all Pis (including agentless control-plane nodes).
   - `pi-cluster/update-parallel.sh` (preferred) / `pi-cluster/update-serial.sh` — run `sudo /usr/local/bin/myupdate.sh` across all Pis; prefer `update-parallel.sh` (much faster, with per-node logs in a private `/tmp/pi-update-*` directory) over `update-serial.sh` (one node at a time with live streaming output).
   - `pi-cluster/update-k3s.sh` — interactively select versions and upgrade K3s (master -> workers staggered >= 60s), Traefik, `metrics-server`, and workstation `kubectl` with SQLite checkpoint & rollback support (`--check`, `--rollback`).
   - `pi-cluster/bulk-scp-up.sh` / `pi-cluster/bulk-scp-down.sh` — copy files to or from every Pi.

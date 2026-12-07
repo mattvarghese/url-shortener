@@ -2,6 +2,16 @@
 - name: Gather hostname of dedicated K3s infra node
   hosts: k3s_infra
   gather_facts: true
+  pre_tasks:
+    - name: Print playbook invocation banner
+      ansible.builtin.debug:
+        msg:
+          - "========================================================================"
+          - ">>> ansible-playbook k3s/setup-infra.yml{% if (traefik_version | default('') | length) > 0 %} -e traefik_version={{ traefik_version }}{% endif %}{% if (metrics_server_version | default('') | length) > 0 %} -e metrics_server_version={{ metrics_server_version }}{% endif %}{% if (traefik_version | default('') | length) == 0 and (metrics_server_version | default('') | length) == 0 %} (auto-resolve latest){% endif %}"
+          - "========================================================================"
+      run_once: true
+      delegate_to: localhost
+      become: false
   tasks: []
 
 - name: Configure infra node and deploy Traefik + metrics-server
@@ -165,6 +175,10 @@
         resolved_traefik_version: "{{ (resolved_infra_raw.stdout | from_json).traefik }}"
         resolved_metrics_server_version: "{{ (resolved_infra_raw.stdout | from_json).metrics_server }}"
 
+    - name: Display resolved Traefik and metrics-server versions
+      ansible.builtin.debug:
+        msg: ">> Resolved infra versions: traefik={{ resolved_traefik_version }}, metrics-server={{ resolved_metrics_server_version }}"
+
     - name: Stage manifests, apply Traefik + Kustomized metrics-server, and clean up
       block:
         - name: Copy k3s/infra manifests to master
@@ -195,21 +209,21 @@
             mode: "0644"
             timeout: 30
 
-        - name: Apply Traefik ingress controller manifest ({{ resolved_traefik_version }})
+        - name: ">> k3s kubectl apply -f {{ remote_infra_dir }}/traefik.yaml (Traefik {{ resolved_traefik_version }})"
           ansible.builtin.command: "k3s kubectl apply -f {{ remote_infra_dir }}/traefik.yaml"
           register: traefik_apply
           changed_when: "'created' in traefik_apply.stdout or 'configured' in traefik_apply.stdout"
 
-        - name: Apply Kustomized metrics-server manifest ({{ resolved_metrics_server_version }}, pinned to infra node atomically)
+        - name: ">> k3s kubectl apply -k {{ remote_infra_dir }}/metrics-server (metrics-server {{ resolved_metrics_server_version }})"
           ansible.builtin.command: "k3s kubectl apply -k {{ remote_infra_dir }}/metrics-server"
           register: ms_apply
           changed_when: "'created' in ms_apply.stdout or 'configured' in ms_apply.stdout"
 
-        - name: Wait for Traefik rollout on {{ infra_node_name }}
+        - name: ">> k3s kubectl rollout status deployment/traefik -n traefik --timeout=420s (on {{ infra_node_name }})"
           ansible.builtin.command: k3s kubectl rollout status deployment/traefik -n traefik --timeout=420s
           changed_when: false
 
-        - name: Wait for metrics-server rollout on {{ infra_node_name }}
+        - name: ">> k3s kubectl rollout status deployment/metrics-server -n kube-system --timeout=420s (on {{ infra_node_name }})"
           ansible.builtin.command: k3s kubectl rollout status deployment/metrics-server -n kube-system --timeout=420s
           changed_when: false
       always:

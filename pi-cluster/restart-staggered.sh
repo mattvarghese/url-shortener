@@ -9,6 +9,7 @@ usage() {
     echo "  -h, --help   Show this help message"
 }
 
+ORIG_ARGS=("$@")
 AUTO_YES=0
 INTERVAL_MINUTES=""
 
@@ -50,6 +51,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_inventory.sh
 source "${SCRIPT_DIR}/_inventory.sh"
 
+print_script_banner "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+
 load_inventory
 warn_if_no_ssh_agent
 
@@ -76,7 +79,7 @@ for i in "${!NODE_NAMES[@]}"; do
     node_host="${NODE_HOSTS[$i]}"
     node_user="${NODE_USERS[$i]}"
     delay=$((idx * INTERVAL_MINUTES))
-    echo "Scheduling reboot on ${node_name} in +${delay} minutes..."
+    log_cmd ssh "${node_user}@${node_host}" "sudo shutdown -r +${delay}"
 
     (
         rc=0

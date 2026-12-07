@@ -84,7 +84,7 @@ spec:
           emptyDir: {}
       containers:
         - name: traefik
-          image: docker.io/library/traefik:v3.8
+          image: docker.io/library/traefik:v3.8.0
           args:
             - --entrypoints.web.address=:80
             - --entrypoints.websecure.address=:443

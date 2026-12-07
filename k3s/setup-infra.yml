@@ -10,7 +10,7 @@
   become: true
   vars:
     infra_node_name: "{{ hostvars[groups['k3s_infra'][0]]['ansible_facts']['hostname'] | lower }}"
-    metrics_server_version: "v0.8.1"
+    metrics_server_version: "v0.9.1"
     remote_infra_dir: /tmp/k3s-infra
   tasks:
     - name: Wait until infra node is registered in K3s

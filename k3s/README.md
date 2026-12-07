@@ -599,6 +599,10 @@ ansible-playbook k3s/uninstall-k3s.yml -e confirm_uninstall=true
 
 # Clean up local kubeconfig if you moved k3s/k3s.yaml to ~/.kube/config (not removed automatically)
 rm -f ~/.kube/config
+
+# Verify all nodes returned cleanly to Phase 1 defaults (K3S: none, 894M RAM, swappiness=60, page-cluster=3, swap=0, docker=active)
+./pi-cluster/status.sh
+./pi-cluster/broadcast.sh 'printf "swappiness=%s page-cluster=%s swap=%s docker=%s k3s=%s gpu_mem16=%s journald_cap=%s\n" "$(cat /proc/sys/vm/swappiness)" "$(cat /proc/sys/vm/page-cluster)" "$(swapon --show --noheadings | wc -l)" "$(systemctl is-active -q docker 2>/dev/null && echo active || echo inactive)" "$(systemctl is-active -q k3s 2>/dev/null && echo server || (systemctl is-active -q k3s-agent 2>/dev/null && echo agent || echo none))" "$(grep -q gpu_mem=16 /boot/firmware/config.txt 2>/dev/null && echo yes || echo no)" "$(test -f /etc/systemd/journald.conf.d/k3s-pi.conf && echo yes || echo no)"'
 ```
 
 ---
@@ -680,9 +684,11 @@ ansible-playbook k3s/uninstall-k3s.yml
 - **Optional flags:**
   - `-e confirm_uninstall=true` — skips the interactive `yes` prompt (useful for unattended/scripted teardowns).
   - `-e undo_hardening=false` — uninstalls K3s, infra pods, and `zram`, while leaving `pre-k3s-hardening.yml` (`gpu_mem=16`, Docker disabled, `journald` cap) in place.
-- **Manual kubeconfig cleanup:** `uninstall-k3s.yml` deletes `k3s/k3s.yaml` automatically, but intentionally does **not** touch `~/.kube/config` in case you manage other clusters there. If you moved `k3s/k3s.yaml` to `~/.kube/config` in Step 5, remove it manually:
+- **Manual kubeconfig cleanup & rollback verification:** `uninstall-k3s.yml` deletes `k3s/k3s.yaml` automatically, but intentionally does **not** touch `~/.kube/config` in case you manage other clusters there. If you moved `k3s/k3s.yaml` to `~/.kube/config` in Step 5, remove it manually and verify all nodes returned to Phase 1 defaults:
   ```bash
   rm -f ~/.kube/config
+  ./pi-cluster/status.sh
+  ./pi-cluster/broadcast.sh 'printf "swappiness=%s page-cluster=%s swap=%s docker=%s k3s=%s gpu_mem16=%s journald_cap=%s\n" "$(cat /proc/sys/vm/swappiness)" "$(cat /proc/sys/vm/page-cluster)" "$(swapon --show --noheadings | wc -l)" "$(systemctl is-active -q docker 2>/dev/null && echo active || echo inactive)" "$(systemctl is-active -q k3s 2>/dev/null && echo server || (systemctl is-active -q k3s-agent 2>/dev/null && echo agent || echo none))" "$(grep -q gpu_mem=16 /boot/firmware/config.txt 2>/dev/null && echo yes || echo no)" "$(test -f /etc/systemd/journald.conf.d/k3s-pi.conf && echo yes || echo no)"'
   ```
 
 ---

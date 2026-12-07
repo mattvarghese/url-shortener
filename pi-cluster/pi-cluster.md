@@ -581,7 +581,7 @@ ansible pis -m shell -a "free -h"
 All cluster utility scripts live in `pi-cluster/` and share `pi-cluster/_inventory.sh` to read `../hosts.ini` automatically (honoring `[all:vars]` `ansible_user`, `ansible_ssh_private_key_file`, and optional per-host `ansible_host=`/`ansible_user=` overrides):
 - `broadcast.sh <cmd>` — run a command in parallel across all Pis via Ansible.
 - `serialcast.sh <cmd>` — run a command serially over SSH with live streaming output.
-- `status.sh` — display a live OS & K3s health table across all Pis (load, RAM, swap/zram, temp, disk, K3s service status).
+- `status.sh` — display a live OS & K3s health table (load, RAM, swap/zram, temp, disk, K3s service status) plus an Installed Versions summary across all Pis and local `kubectl`.
 - `shutdown.sh [args...]` — broadcast a confirmed `shutdown` across all Pis (defaults to `-h now`, or pass e.g. `-r now`, `-r +1`, `-c`).
 - `restart-staggered.sh [-y] [interval_minutes]` — schedule confirmed staggered reboots (default 5 min apart).
 - `update-parallel.sh` (preferred) / `update-serial.sh` — run `sudo /usr/local/bin/myupdate.sh` across all Pis; prefer `update-parallel.sh` (much faster, with per-node logs in a private `/tmp/pi-update-*` directory) over `update-serial.sh` (serial, live streaming output).
@@ -656,4 +656,4 @@ Once all 10 Pis pass `ansible pis -m ping`, continue to **[`k3s/README.md`](../k
 
 1. **`k3s/pre-k3s-hardening.yml`** — verifies memory cgroups, verifies `vxlan`/`zram` kernel modules (installing `linux-modules-extra-*` only if missing on older Ubuntu releases), stops/disables Docker + system `containerd`, sets `gpu_mem=16`, disables non-zram swap, sets `vm.swappiness=1` on workers, caps `systemd-journald` disk usage, and staggers reboots 1 minute apart.
 2. **`k3s/install-k3s.yml`** — configures `zram` and installs a lean K3s control plane (`disable-agent: true`, `egress-selector-mode: pod`, `disable-helm-controller: true`, `tls-san`) on `[k3s_master]` (`pi-10.lan`), joins `[k3s_workers]` (`pi-01.lan`–`pi-09.lan`) in batches of 3 pinned to the master's exact K3s version, and fetches the `0600` kubeconfig.
-3. **`k3s/setup-infra.yml`** — ensures `[k3s_infra]` (`pi-09.lan`) is labeled/tainted and deploys the latest compatible Traefik v3 (ports 80/443) + Kustomized `metrics-server` onto it, keeping `pi-01.lan`–`pi-08.lan` free for application workloads.
+3. **`k3s/setup-infra.yml`** — ensures `[k3s_infra]` (`pi-09.lan`) is labeled/tainted and deploys the latest stable Traefik (ports 80/443) + Kustomized `metrics-server` onto it, keeping `pi-01.lan`–`pi-08.lan` free for application workloads.

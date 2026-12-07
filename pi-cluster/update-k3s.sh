@@ -72,23 +72,29 @@ K3S_ANY_WORKER_NEEDS_UPDATE=0
 WORKER_K8S_NAMES=()
 WORKER_CUR_VERS=()
 WORKER_IS_INFRA=()
+K3S_CANDIDATES=()
+EFFECTIVE_CLUSTER_MINOR=""
 
 CUR_TRAEFIK_TAG=""
 TARGET_TRAEFIK_TAG=""
 TRAEFIK_ACTION=""
 TRAEFIK_NOTES=""
+TRAEFIK_CANDIDATES=()
 
 CUR_MS_VER=""
 TARGET_MS_VER=""
 MS_ACTION=""
 MS_NOTES=""
+MS_CANDIDATES=()
 
 CUR_KUBECTL_VER=""
 TARGET_KUBECTL_VER=""
 KUBECTL_ACTION=""
 KUBECTL_NOTES=""
+KUBECTL_CANDIDATES=()
 KUBECTL_BIN_PATH=""
 LOCAL_ARCH=""
+GIT_WARNED=0
 
 STAGED_K3S_BIN=""
 STAGED_K3S_SHA=""
@@ -98,27 +104,28 @@ usage() {
 Usage: $0 [options]
 
 Safely upgrades K3s (master first, then workers 1-by-1 with >=60s stagger),
-installed ecosystem components (Traefik v3.x, metrics-server), and local
+installed ecosystem components (Traefik, metrics-server), and local
 kubectl with WAL-safe SQLite checkpointing and rollback support.
 
 Default (no arguments): interactive mode — inspects live cluster versions,
-checks compatibility/disk/PDBs, prints the full Upgrade Plan, and asks for
-confirmation before making any changes.
+checks compatibility/disk/PDBs, prints the Upgrade Plan, lets you choose
+exact target versions (or skip) per component, and asks for final confirmation
+before making any changes.
 
 Options:
   -h, --help                     Show this help message
       --check, --dry-run         Read-only version discovery, pre-flight checks,
-                                 and upgrade plan (zero mutations, zero downloads)
-  -y, --yes                      Skip interactive confirmation prompt
+                                 and upgrade plan with available versions (zero mutations)
+  -y, --yes                      Skip interactive version picker & confirmation (picks latest eligible)
       --only <csv>               Upgrade only listed components (subset of:
                                  k3s,traefik,metrics-server,kubectl)
       --skip <csv>               Skip listed components (mutually exclusive with --only)
       --k3s-channel <channel>    K3s release channel (default: stable)
-      --k3s-version <ver>        Pin exact K3s version (e.g., v1.37.4+k3s1)
-      --traefik-version <tag>    Pin exact Traefik v3 patch tag (e.g., v3.8.1)
+      --k3s-version <ver>        Pin exact K3s version (format: v1.X.Y+k3sN)
+      --traefik-version <tag>    Pin exact Traefik release tag (format: vX.Y.Z)
       --metrics-server-version <tag>
-                                 Pin exact metrics-server tag (e.g., v0.8.2)
-      --kubectl-version <ver>    Pin exact kubectl version (e.g., v1.37.4)
+                                 Pin exact metrics-server tag (format: vX.Y.Z)
+      --kubectl-version <ver>    Pin exact kubectl version (format: v1.X.Y)
       --stagger <seconds>        Seconds between node restarts (default: 60, min: 60)
       --drain-infra              Also drain [k3s_infra] node during agent upgrade
                                  (default skips drain on infra node to avoid ingress outage)
@@ -126,10 +133,10 @@ Options:
       --rollback [latest|<dir>]  Roll back cluster/workstation from a saved checkpoint
 
 Examples:
-  $0                             # Interactive full check + plan + confirmed upgrade
-  $0 --check                     # Read-only check & upgrade plan
+  $0                             # Interactive plan + per-component version picker + upgrade
+  $0 --check                     # Read-only check, plan, and available versions
   $0 --only k3s --stagger 90     # Upgrade only K3s with 90s stagger between nodes
-  $0 --skip kubectl -y           # Non-interactive cluster-only upgrade
+  $0 --skip kubectl -y           # Non-interactive cluster-only upgrade to latest eligible
   $0 --rollback latest           # Roll back from the most recent checkpoint
 EOF
 }
@@ -299,19 +306,28 @@ parse_args() {
     fi
 
     if [ -n "$PIN_K3S_VER" ] && [[ ! "$PIN_K3S_VER" =~ ^v1\.[0-9]+\.[0-9]+\+k3s[0-9]+$ ]]; then
-        die "Invalid --k3s-version '${PIN_K3S_VER}'. Expected format like v1.37.4+k3s1."
+        die "Invalid --k3s-version '${PIN_K3S_VER}'. Expected format: v1.X.Y+k3sN."
     fi
 
-    if [ -n "$PIN_TRAEFIK_VER" ] && [[ ! "$PIN_TRAEFIK_VER" =~ ^v3\.[0-9]+\.[0-9]+$ ]]; then
-        die "Invalid --traefik-version '${PIN_TRAEFIK_VER}'. Expected exact Traefik v3 patch tag like v3.8.1 (v4+ is blocked to prevent breaking changes)."
+    if [ -n "$PIN_TRAEFIK_VER" ]; then
+        if [[ ! "$PIN_TRAEFIK_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            die "Invalid --traefik-version '${PIN_TRAEFIK_VER}'. Expected exact release tag: vX.Y.Z."
+        fi
+        local t_pin_rest="${PIN_TRAEFIK_VER#v}"
+        local t_pin_maj="${t_pin_rest%%.*}"
+        local t_pin_min="${t_pin_rest#*.}"
+        t_pin_min="${t_pin_min%%.*}"
+        if [ "$t_pin_maj" -lt 3 ] || { [ "$t_pin_maj" -eq 3 ] && [ "$t_pin_min" -lt 1 ]; }; then
+            warn "traefik.yaml uses EndpointSlices RBAC; Traefik < 3.1 may fail RBAC checks."
+        fi
     fi
 
     if [ -n "$PIN_MS_VER" ] && [[ ! "$PIN_MS_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        die "Invalid --metrics-server-version '${PIN_MS_VER}'. Expected format like v0.8.2."
+        die "Invalid --metrics-server-version '${PIN_MS_VER}'. Expected format: vX.Y.Z."
     fi
 
     if [ -n "$PIN_KUBECTL_VER" ] && [[ ! "$PIN_KUBECTL_VER" =~ ^v1\.[0-9]+\.[0-9]+$ ]]; then
-        die "Invalid --kubectl-version '${PIN_KUBECTL_VER}'. Expected format like v1.37.4."
+        die "Invalid --kubectl-version '${PIN_KUBECTL_VER}'. Expected format: v1.X.Y."
     fi
 
     if [ -n "$ONLY_CSV" ]; then
@@ -570,6 +586,16 @@ print(-1 if a < b else (1 if a > b else 0))
 ' "$1" "$2"
 }
 
+semver_major() {
+    python3 -c '
+import re, sys
+m = re.match(r"^v?(\d+)\.", sys.argv[1].strip())
+if not m:
+    raise SystemExit(1)
+print(int(m.group(1)))
+' "$1"
+}
+
 semver_minor() {
     python3 -c '
 import re, sys
@@ -578,6 +604,107 @@ if not m:
     raise SystemExit(1)
 print(int(m.group(2)))
 ' "$1"
+}
+
+is_major_jump() {
+    local cur="$1" tgt="$2"
+    local cm tm
+    cm="$(semver_major "$cur" 2>/dev/null || true)"
+    tm="$(semver_major "$tgt" 2>/dev/null || true)"
+    [ -n "$cm" ] && [ -n "$tm" ] && [ "$tm" -gt "$cm" ]
+}
+
+enumerate_git_tags() {
+    local repo_url="$1"
+    shift
+    if ! command -v git >/dev/null 2>&1; then
+        if [ "$GIT_WARNED" -eq 0 ]; then
+            warn "'git' not found in PATH; intermediate version enumeration unavailable (showing latest eligible only)."
+            GIT_WARNED=1
+        fi
+        return 0
+    fi
+    local timeout_prefix=()
+    command -v timeout >/dev/null 2>&1 && timeout_prefix=(timeout 15)
+    GIT_TERMINAL_PROMPT=0 ${timeout_prefix[@]+"${timeout_prefix[@]}"} git -c protocol.version=2 ls-remote --tags --refs "$repo_url" "$@" 2>/dev/null \
+        | awk -F'refs/tags/' 'NF >= 2 {print $2}' || true
+}
+
+filter_versions_in_range() {
+    # mode: k3s | semver | kubectl
+    # args: mode cur_ver ceiling_ver [eff_minor]
+    python3 -c '
+import re, sys
+
+mode = sys.argv[1]
+cur = sys.argv[2].strip()
+ceil = sys.argv[3].strip()
+eff_minor = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+
+if mode == "k3s":
+    pat = re.compile(r"^v(\d+)\.(\d+)\.(\d+)\+k3s(\d+)$")
+    def key(v):
+        m = pat.match(v)
+        return tuple(int(x) for x in m.groups()) if m else None
+elif mode == "kubectl":
+    pat = re.compile(r"^v(1)\.(\d+)\.(\d+)$")
+    def key(v):
+        m = pat.match(v)
+        return tuple(int(x) for x in m.groups()) if m else None
+else:
+    pat = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+    def key(v):
+        m = pat.match(v)
+        return tuple(int(x) for x in m.groups()) if m else None
+
+ck = key(ceil)
+if ck is None:
+    print(ceil)
+    raise SystemExit(0)
+
+# Parse cur (including floating vX.Y for Traefik)
+cur_k = key(cur)
+inclusive_lower = False
+if cur_k is None and mode == "semver":
+    mf = re.match(r"^v(\d+)\.(\d+)$", cur)
+    if mf:
+        cur_k = (int(mf.group(1)), int(mf.group(2)), 0)
+        inclusive_lower = True
+
+raw_tags = [line.strip() for line in sys.stdin if line.strip()]
+seen = {}
+
+# Special case: kubectl ahead of cluster minor (cur > ceiling) -> offer tags in eff_minor up to ceiling
+if mode == "kubectl" and cur_k is not None and cur_k > ck:
+    for t in raw_tags:
+        tk = key(t)
+        if tk is None:
+            continue
+        if eff_minor is not None and tk[1] != eff_minor:
+            continue
+        if tk <= ck:
+            seen[tk] = t
+    seen[ck] = ceil
+elif cur_k is None:
+    # Non-semver live tag (e.g., latest or v3) -> offer ceiling directly
+    seen[ck] = ceil
+else:
+    for t in raw_tags:
+        tk = key(t)
+        if tk is None:
+            continue
+        if mode == "kubectl" and eff_minor is not None and abs(tk[1] - eff_minor) > 1:
+            continue
+        lower_ok = (tk >= cur_k) if inclusive_lower else (tk > cur_k)
+        if lower_ok and tk <= ck:
+            seen[tk] = t
+    # Always ensure ceiling is included (covers worker-skew repair where cur == ceiling, or git fallback)
+    if (cur_k == ck) or (inclusive_lower and ck >= cur_k) or (ck > cur_k):
+        seen[ck] = ceil
+
+for k in sorted(seen):
+    print(seen[k])
+' "$@"
 }
 
 parse_k3s_channel_json() {
@@ -606,26 +733,6 @@ discover_k3s_channel() {
     parse_k3s_channel_json "$channel" <<<"$json"
 }
 
-parse_traefik_dockerhub_json() {
-    python3 -c '
-import json, re, sys
-
-payload = json.load(sys.stdin)
-best = None
-for item in payload.get("results", []):
-    name = item.get("name", "")
-    m = re.match(r"^v(3)\.(\d+)\.(\d+)$", name)
-    if m:
-        key = tuple(int(x) for x in m.groups())
-        if best is None or key > best[0]:
-            best = (key, name)
-if best:
-    print(best[1])
-    raise SystemExit(0)
-raise SystemExit(1)
-'
-}
-
 parse_traefik_atom_xml() {
     python3 -c '
 import re, sys, xml.etree.ElementTree as ET
@@ -642,7 +749,7 @@ for entry in root.findall("a:entry", ns):
     if link is not None and link.attrib.get("href"):
         candidates.append(link.attrib["href"].rstrip("/").split("/")[-1])
     for cand in candidates:
-        m = re.match(r"^v(3)\.(\d+)\.(\d+)$", cand)
+        m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", cand)
         if m:
             key = tuple(int(x) for x in m.groups())
             if best is None or key > best[0]:
@@ -654,12 +761,12 @@ raise SystemExit(1)
 '
 }
 
-discover_traefik_v3() {
-    local json=""
-    if json="$(curl -fsSL --connect-timeout 10 --max-time 30 \
-        "https://hub.docker.com/v2/repositories/library/traefik/tags?ordering=last_updated&page_size=100&name=v3." 2>/dev/null)"; then
+discover_traefik_latest() {
+    local headers=""
+    if headers="$(curl -fsSI --connect-timeout 10 --max-time 30 \
+        "https://github.com/traefik/traefik/releases/latest" 2>/dev/null)"; then
         local tag
-        if tag="$(parse_traefik_dockerhub_json <<<"$json")"; then
+        if tag="$(parse_github_redirect_tag <<<"$headers")"; then
             printf '%s\n' "$tag"
             return 0
         fi
@@ -1092,14 +1199,128 @@ printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$arch" "$avail_mb" "$use_pct" "$k3s_ver" "$no
 }
 
 # ---------------------------------------------------------------------------
-# Resolve Target Versions & Enforce Kubernetes Skew Rules
+# Resolve Target Versions, Enumerate Candidates & Enforce Skew Rules
 # ---------------------------------------------------------------------------
+recompute_k3s_flags_for_target() {
+    local target="$1"
+    local cur_minor
+    cur_minor="$(semver_minor "$CUR_K3S_VER")"
+
+    if [ "$K3S_ACTION" = "skipped" ] || [ -z "$target" ] || [ "$target" = "-" ]; then
+        K3S_MASTER_NEEDS_UPDATE=0
+        K3S_ANY_WORKER_NEEDS_UPDATE=0
+        EFFECTIVE_CLUSTER_MINOR="$cur_minor"
+        return 0
+    fi
+
+    local cmp
+    cmp="$(k3s_ver_cmp "$CUR_K3S_VER" "$target")"
+    if [ "$cmp" -gt 0 ]; then
+        die "Refusing K3s patch downgrade (${CUR_K3S_VER} -> ${target}). Use '$0 --rollback' to revert from a checkpoint."
+    fi
+
+    K3S_MASTER_NEEDS_UPDATE=0
+    [ "$cmp" -lt 0 ] && K3S_MASTER_NEEDS_UPDATE=1
+
+    K3S_ANY_WORKER_NEEDS_UPDATE=0
+    local i
+    for i in "${!WORKER_NAMES[@]}"; do
+        local wcmp
+        wcmp="$(k3s_ver_cmp "${WORKER_CUR_VERS[$i]}" "$target")"
+        if [ "$wcmp" -gt 0 ]; then
+            die "Worker ${WORKER_NAMES[$i]} (${WORKER_CUR_VERS[$i]}) is newer than target ${target}."
+        elif [ "$wcmp" -lt 0 ]; then
+            K3S_ANY_WORKER_NEEDS_UPDATE=1
+        fi
+    done
+
+    if [ "$K3S_MASTER_NEEDS_UPDATE" -eq 1 ] || [ "$K3S_ANY_WORKER_NEEDS_UPDATE" -eq 1 ]; then
+        K3S_ACTION="upgrade"
+        EFFECTIVE_CLUSTER_MINOR="$(semver_minor "$target")"
+    else
+        K3S_ACTION="up-to-date"
+        EFFECTIVE_CLUSTER_MINOR="$cur_minor"
+    fi
+}
+
+resolve_kubectl_for_effective_minor() {
+    local eff_minor="$1"
+    KUBECTL_CANDIDATES=()
+    KUBECTL_NOTES=""
+
+    if [ "$DO_KUBECTL" -ne 1 ]; then
+        CUR_KUBECTL_VER="-"
+        TARGET_KUBECTL_VER="-"
+        KUBECTL_ACTION="skipped"
+        return 0
+    fi
+
+    if [ -n "$PIN_KUBECTL_VER" ]; then
+        TARGET_KUBECTL_VER="$PIN_KUBECTL_VER"
+    else
+        TARGET_KUBECTL_VER="$(discover_kubectl_for_minor "$eff_minor")"
+    fi
+
+    local k_target_minor
+    k_target_minor="$(semver_minor "$TARGET_KUBECTL_VER")"
+    local diff=$((k_target_minor - eff_minor))
+    if [ "$diff" -lt -1 ] || [ "$diff" -gt 1 ]; then
+        die "kubectl ${TARGET_KUBECTL_VER} violates Kubernetes +-1 minor skew policy against cluster minor 1.${eff_minor}."
+    fi
+
+    if [ "$CUR_KUBECTL_VER" = "$TARGET_KUBECTL_VER" ]; then
+        KUBECTL_ACTION="up-to-date"
+        return 0
+    fi
+
+    KUBECTL_ACTION="upgrade"
+    local k_cur_minor kcmp
+    k_cur_minor="$(semver_minor "$CUR_KUBECTL_VER")"
+    kcmp="$(k3s_ver_cmp "$CUR_KUBECTL_VER" "$TARGET_KUBECTL_VER")"
+    if [ "$kcmp" -gt 0 ]; then
+        KUBECTL_NOTES="align to cluster 1.${eff_minor} (linux/${LOCAL_ARCH})"
+    else
+        KUBECTL_NOTES="matches cluster 1.${eff_minor} (linux/${LOCAL_ARCH})"
+    fi
+
+    if [ -n "$PIN_KUBECTL_VER" ]; then
+        KUBECTL_CANDIDATES=("$TARGET_KUBECTL_VER")
+        return 0
+    fi
+
+    # Enumerate eligible stable kubectl tags via Protocol-v2 git ls-remote
+    local prefixes=()
+    if [ "$kcmp" -gt 0 ]; then
+        prefixes=("refs/tags/v1.${eff_minor}.*")
+    else
+        local min_m="$k_cur_minor"
+        [ "$min_m" -lt $((eff_minor - 1)) ] && min_m=$((eff_minor - 1))
+        local max_m="$k_target_minor"
+        [ "$max_m" -gt $((eff_minor + 1)) ] && max_m=$((eff_minor + 1))
+        local m
+        for (( m = min_m; m <= max_m; m++ )); do
+            prefixes+=("refs/tags/v1.${m}.*")
+        done
+    fi
+
+    local raw_tags=""
+    raw_tags="$(enumerate_git_tags "https://github.com/kubernetes/kubernetes.git" "${prefixes[@]}")"
+    mapfile -t KUBECTL_CANDIDATES < <(filter_versions_in_range "kubectl" "$CUR_KUBECTL_VER" "$TARGET_KUBECTL_VER" "$eff_minor" <<<"$raw_tags")
+    if [ "${#KUBECTL_CANDIDATES[@]}" -eq 0 ]; then
+        KUBECTL_CANDIDATES=("$TARGET_KUBECTL_VER")
+    fi
+}
+
 resolve_targets() {
-    log "Discovering target versions and verifying compatibility..."
+    log "Discovering target versions and enumerating eligible stable releases..."
 
     local cur_minor
     cur_minor="$(semver_minor "$CUR_K3S_VER")"
-    local effective_minor="$cur_minor"
+    EFFECTIVE_CLUSTER_MINOR="$cur_minor"
+    K3S_CANDIDATES=()
+    TRAEFIK_CANDIDATES=()
+    MS_CANDIDATES=()
+    KUBECTL_CANDIDATES=()
 
     # --- K3s ---
     if [ "$DO_K3S" -eq 1 ]; then
@@ -1128,51 +1349,40 @@ resolve_targets() {
             TARGET_K3S_VER="$raw_target"
         fi
 
-        local cmp
-        cmp="$(k3s_ver_cmp "$CUR_K3S_VER" "$TARGET_K3S_VER")"
-        if [ "$cmp" -gt 0 ]; then
-            die "Refusing K3s patch downgrade (${CUR_K3S_VER} -> ${TARGET_K3S_VER}). Use '$0 --rollback' to revert from a checkpoint."
-        fi
-
-        K3S_MASTER_NEEDS_UPDATE=0
-        if [ "$cmp" -lt 0 ]; then
-            K3S_MASTER_NEEDS_UPDATE=1
-        fi
-
-        # Check worker versions (catches pre-existing skew too)
-        K3S_ANY_WORKER_NEEDS_UPDATE=0
         local skewed_workers=()
         local i
         for i in "${!WORKER_NAMES[@]}"; do
-            local wcmp
-            wcmp="$(k3s_ver_cmp "${WORKER_CUR_VERS[$i]}" "$TARGET_K3S_VER")"
-            if [ "$wcmp" -gt 0 ]; then
-                die "Worker ${WORKER_NAMES[$i]} (${WORKER_CUR_VERS[$i]}) is newer than target ${TARGET_K3S_VER}."
-            elif [ "$wcmp" -lt 0 ]; then
-                K3S_ANY_WORKER_NEEDS_UPDATE=1
-            fi
             if [ "${WORKER_CUR_VERS[$i]}" != "$CUR_K3S_VER" ]; then
                 skewed_workers+=("${WORKER_NAMES[$i]}=${WORKER_CUR_VERS[$i]}")
             fi
         done
-
         if [ "${#skewed_workers[@]}" -gt 0 ]; then
             local skew_msg="pre-existing skew: ${skewed_workers[*]}"
             K3S_NOTES="${K3S_NOTES:+${K3S_NOTES}; }${skew_msg}"
         fi
 
-        if [ "$K3S_MASTER_NEEDS_UPDATE" -eq 1 ] || [ "$K3S_ANY_WORKER_NEEDS_UPDATE" -eq 1 ]; then
-            K3S_ACTION="upgrade"
-            effective_minor="$(semver_minor "$TARGET_K3S_VER")"
-        else
-            K3S_ACTION="up-to-date"
+        recompute_k3s_flags_for_target "$TARGET_K3S_VER"
+
+        if [ "$K3S_ACTION" = "upgrade" ]; then
+            if [ -n "$PIN_K3S_VER" ] || [ "$K3S_MASTER_NEEDS_UPDATE" -eq 0 ]; then
+                K3S_CANDIDATES=("$TARGET_K3S_VER")
+            else
+                local ceil_minor
+                ceil_minor="$(semver_minor "$TARGET_K3S_VER")"
+                local k3s_prefixes=("refs/tags/v1.${cur_minor}.*")
+                [ "$ceil_minor" -gt "$cur_minor" ] && k3s_prefixes+=("refs/tags/v1.${ceil_minor}.*")
+                local k3s_tags
+                k3s_tags="$(enumerate_git_tags "https://github.com/k3s-io/k3s.git" "${k3s_prefixes[@]}")"
+                mapfile -t K3S_CANDIDATES < <(filter_versions_in_range "k3s" "$CUR_K3S_VER" "$TARGET_K3S_VER" <<<"$k3s_tags")
+                [ "${#K3S_CANDIDATES[@]}" -gt 0 ] || K3S_CANDIDATES=("$TARGET_K3S_VER")
+            fi
         fi
     else
         TARGET_K3S_VER="-"
         K3S_ACTION="skipped"
     fi
 
-    # --- Traefik ---
+    # --- Traefik (any stable major vX.Y.Z; annotates major jumps) ---
     if [ "$DO_TRAEFIK" -eq 1 ]; then
         if [ "$CUR_TRAEFIK_TAG" = "not-installed" ]; then
             TARGET_TRAEFIK_TAG="-"
@@ -1182,19 +1392,29 @@ resolve_targets() {
             if [ -n "$PIN_TRAEFIK_VER" ]; then
                 TARGET_TRAEFIK_TAG="$PIN_TRAEFIK_VER"
             else
-                TARGET_TRAEFIK_TAG="$(discover_traefik_v3)" \
-                    || die "Failed to discover latest Traefik v3.x.y tag."
+                TARGET_TRAEFIK_TAG="$(discover_traefik_latest)" \
+                    || die "Failed to discover latest Traefik release tag."
             fi
             if [ "$CUR_TRAEFIK_TAG" = "$TARGET_TRAEFIK_TAG" ]; then
                 TRAEFIK_ACTION="up-to-date"
-            elif [[ "$CUR_TRAEFIK_TAG" =~ ^v3\.[0-9]+\.[0-9]+$ ]] && [ -z "$PIN_TRAEFIK_VER" ] && \
+            elif [[ "$CUR_TRAEFIK_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ -z "$PIN_TRAEFIK_VER" ] && \
                  [ "$(k3s_ver_cmp "$CUR_TRAEFIK_TAG" "$TARGET_TRAEFIK_TAG")" -gt 0 ]; then
                 TRAEFIK_ACTION="up-to-date"
                 TRAEFIK_NOTES="live ${CUR_TRAEFIK_TAG} newer than discovered ${TARGET_TRAEFIK_TAG}"
             else
                 TRAEFIK_ACTION="upgrade"
-                if [[ "$CUR_TRAEFIK_TAG" =~ ^v3\.[0-9]+$ ]]; then
-                    TRAEFIK_NOTES="pins floating ${CUR_TRAEFIK_TAG} -> exact patch ${TARGET_TRAEFIK_TAG}"
+                if [[ "$CUR_TRAEFIK_TAG" =~ ^v[0-9]+(\.[0-9]+)?$ ]] || [ "$CUR_TRAEFIK_TAG" = "latest" ]; then
+                    TRAEFIK_NOTES="pins floating ${CUR_TRAEFIK_TAG} -> exact ${TARGET_TRAEFIK_TAG}"
+                elif is_major_jump "$CUR_TRAEFIK_TAG" "$TARGET_TRAEFIK_TAG"; then
+                    TRAEFIK_NOTES="[MAJOR - review flags/RBAC/breaking changes]"
+                fi
+                if [ -n "$PIN_TRAEFIK_VER" ]; then
+                    TRAEFIK_CANDIDATES=("$TARGET_TRAEFIK_TAG")
+                else
+                    local t_tags
+                    t_tags="$(enumerate_git_tags "https://github.com/traefik/traefik.git" "refs/tags/v*")"
+                    mapfile -t TRAEFIK_CANDIDATES < <(filter_versions_in_range "semver" "$CUR_TRAEFIK_TAG" "$TARGET_TRAEFIK_TAG" <<<"$t_tags")
+                    [ "${#TRAEFIK_CANDIDATES[@]}" -gt 0 ] || TRAEFIK_CANDIDATES=("$TARGET_TRAEFIK_TAG")
                 fi
             fi
         fi
@@ -1219,14 +1439,22 @@ resolve_targets() {
             fi
             if [ "$CUR_MS_VER" = "$TARGET_MS_VER" ]; then
                 MS_ACTION="up-to-date"
+            elif [[ "$CUR_MS_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ -z "$PIN_MS_VER" ] && \
+                 [ "$(k3s_ver_cmp "$CUR_MS_VER" "$TARGET_MS_VER")" -gt 0 ]; then
+                MS_ACTION="up-to-date"
+                MS_NOTES="live ${CUR_MS_VER} newer than discovered ${TARGET_MS_VER}"
             else
-                local mcmp
-                mcmp="$(k3s_ver_cmp "$CUR_MS_VER" "$TARGET_MS_VER")"
-                if [ "$mcmp" -gt 0 ] && [ -z "$PIN_MS_VER" ]; then
-                    MS_ACTION="up-to-date"
-                    MS_NOTES="live ${CUR_MS_VER} newer than discovered ${TARGET_MS_VER}"
+                MS_ACTION="upgrade"
+                if is_major_jump "$CUR_MS_VER" "$TARGET_MS_VER"; then
+                    MS_NOTES="[MAJOR - review breaking changes]"
+                fi
+                if [ -n "$PIN_MS_VER" ]; then
+                    MS_CANDIDATES=("$TARGET_MS_VER")
                 else
-                    MS_ACTION="upgrade"
+                    local ms_tags
+                    ms_tags="$(enumerate_git_tags "https://github.com/kubernetes-sigs/metrics-server.git" "refs/tags/v*")"
+                    mapfile -t MS_CANDIDATES < <(filter_versions_in_range "semver" "$CUR_MS_VER" "$TARGET_MS_VER" <<<"$ms_tags")
+                    [ "${#MS_CANDIDATES[@]}" -gt 0 ] || MS_CANDIDATES=("$TARGET_MS_VER")
                 fi
             fi
         fi
@@ -1237,30 +1465,17 @@ resolve_targets() {
     fi
 
     # --- kubectl (matched to effective cluster minor, strict +-1 skew gate) ---
-    if [ "$DO_KUBECTL" -eq 1 ]; then
-        if [ -n "$PIN_KUBECTL_VER" ]; then
-            TARGET_KUBECTL_VER="$PIN_KUBECTL_VER"
-        else
-            TARGET_KUBECTL_VER="$(discover_kubectl_for_minor "$effective_minor")"
-        fi
+    resolve_kubectl_for_effective_minor "$EFFECTIVE_CLUSTER_MINOR"
+}
 
-        local k_target_minor
-        k_target_minor="$(semver_minor "$TARGET_KUBECTL_VER")"
-        local diff=$((k_target_minor - effective_minor))
-        if [ "$diff" -lt -1 ] || [ "$diff" -gt 1 ]; then
-            die "kubectl ${TARGET_KUBECTL_VER} violates Kubernetes +-1 minor skew policy against cluster minor 1.${effective_minor}."
-        fi
-
-        if [ "$CUR_KUBECTL_VER" = "$TARGET_KUBECTL_VER" ]; then
-            KUBECTL_ACTION="up-to-date"
-        else
-            KUBECTL_ACTION="upgrade"
-            KUBECTL_NOTES="matches cluster 1.${effective_minor} (linux/${LOCAL_ARCH})"
-        fi
+format_avail_count() {
+    local action="$1" cnt="$2"
+    if [ "$action" != "upgrade" ] || [ "$cnt" -eq 0 ]; then
+        echo "-"
+    elif [ "$cnt" -eq 1 ]; then
+        echo "1 version"
     else
-        CUR_KUBECTL_VER="-"
-        TARGET_KUBECTL_VER="-"
-        KUBECTL_ACTION="skipped"
+        echo "${cnt} versions"
     fi
 }
 
@@ -1270,11 +1485,19 @@ print_upgrade_plan() {
     echo " K3s Cluster Upgrade Plan"
     echo "========================================================================"
     {
-        printf 'COMPONENT\tCURRENT\tTARGET\tACTION\tNOTES\n'
-        printf 'k3s\t%s\t%s\t%s\t%s\n' "$CUR_K3S_VER" "$TARGET_K3S_VER" "$K3S_ACTION" "${K3S_NOTES:-bundled CoreDNS/local-path auto-reconcile}"
-        printf 'traefik\t%s\t%s\t%s\t%s\n' "$CUR_TRAEFIK_TAG" "$TARGET_TRAEFIK_TAG" "$TRAEFIK_ACTION" "${TRAEFIK_NOTES:--}"
-        printf 'metrics-server\t%s\t%s\t%s\t%s\n' "$CUR_MS_VER" "$TARGET_MS_VER" "$MS_ACTION" "${MS_NOTES:--}"
-        printf 'kubectl\t%s\t%s\t%s\t%s\n' "$CUR_KUBECTL_VER" "$TARGET_KUBECTL_VER" "$KUBECTL_ACTION" "${KUBECTL_NOTES:--}"
+        printf 'COMPONENT\tCURRENT\tLATEST\tAVAILABLE\tACTION\tNOTES\n'
+        printf 'k3s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$CUR_K3S_VER" "$TARGET_K3S_VER" "$(format_avail_count "$K3S_ACTION" "${#K3S_CANDIDATES[@]}")" \
+            "$K3S_ACTION" "${K3S_NOTES:-bundled CoreDNS/local-path auto-reconcile}"
+        printf 'traefik\t%s\t%s\t%s\t%s\t%s\n' \
+            "$CUR_TRAEFIK_TAG" "$TARGET_TRAEFIK_TAG" "$(format_avail_count "$TRAEFIK_ACTION" "${#TRAEFIK_CANDIDATES[@]}")" \
+            "$TRAEFIK_ACTION" "${TRAEFIK_NOTES:--}"
+        printf 'metrics-server\t%s\t%s\t%s\t%s\t%s\n' \
+            "$CUR_MS_VER" "$TARGET_MS_VER" "$(format_avail_count "$MS_ACTION" "${#MS_CANDIDATES[@]}")" \
+            "$MS_ACTION" "${MS_NOTES:--}"
+        printf 'kubectl\t%s\t%s\t%s\t%s\t%s\n' \
+            "$CUR_KUBECTL_VER" "$TARGET_KUBECTL_VER" "$(format_avail_count "$KUBECTL_ACTION" "${#KUBECTL_CANDIDATES[@]}")" \
+            "$KUBECTL_ACTION" "${KUBECTL_NOTES:--}"
     } | awk -F'\t' '
     {
         rows[NR] = $0
@@ -1313,6 +1536,172 @@ print_upgrade_plan() {
     echo "Stagger:          ${STAGGER_SECONDS}s between node restarts"
     echo "Checkpoint root:  ${BACKUP_ROOT} (and ${REMOTE_BACKUP_ROOT} on Pis, keeping last ${MAX_BACKUPS})"
     echo "========================================================================"
+}
+
+print_version_choices() {
+    local label="$1" cur="$2" skew_note="$3"
+    shift 3
+    local cands=("$@")
+    local n="${#cands[@]}"
+    echo ""
+    echo "Available ${label} versions (current: ${cur}, oldest -> newest):"
+    local i
+    for (( i = 0; i < n; i++ )); do
+        local v="${cands[$i]}"
+        local tags=""
+        if [ "$i" -eq $((n - 1)) ]; then
+            tags="[latest, default]"
+        fi
+        if [ -n "$skew_note" ] && [ "$v" = "$cur" ]; then
+            tags="${tags:+${tags} }(${skew_note})"
+        fi
+        if is_major_jump "$cur" "$v"; then
+            tags="${tags:+${tags} }[MAJOR - may have breaking flag/RBAC changes]"
+        fi
+        printf '  [%d] %s%s\n' "$((i + 1))" "$v" "${tags:+  ${tags}}"
+    done
+}
+
+print_available_versions_summary() {
+    if [ "$K3S_ACTION" = "upgrade" ] && [ "${#K3S_CANDIDATES[@]}" -gt 0 ]; then
+        local sn=""
+        [ "$K3S_MASTER_NEEDS_UPDATE" -eq 0 ] && [ "$K3S_ANY_WORKER_NEEDS_UPDATE" -eq 1 ] && sn="aligns skewed workers to master"
+        print_version_choices "k3s" "$CUR_K3S_VER" "$sn" "${K3S_CANDIDATES[@]}"
+    fi
+    if [ "$TRAEFIK_ACTION" = "upgrade" ] && [ "${#TRAEFIK_CANDIDATES[@]}" -gt 0 ]; then
+        print_version_choices "traefik" "$CUR_TRAEFIK_TAG" "" "${TRAEFIK_CANDIDATES[@]}"
+    fi
+    if [ "$MS_ACTION" = "upgrade" ] && [ "${#MS_CANDIDATES[@]}" -gt 0 ]; then
+        print_version_choices "metrics-server" "$CUR_MS_VER" "" "${MS_CANDIDATES[@]}"
+    fi
+    if [ "$KUBECTL_ACTION" = "upgrade" ] && [ "${#KUBECTL_CANDIDATES[@]}" -gt 0 ]; then
+        print_version_choices "kubectl" "$CUR_KUBECTL_VER" "" "${KUBECTL_CANDIDATES[@]}"
+    fi
+}
+
+prompt_pick_version() {
+    # Sets global PICKED_VERSION ("SKIP" or chosen tag)
+    local label="$1" cur="$2" skew_note="$3"
+    shift 3
+    local cands=("$@")
+    local n="${#cands[@]}"
+    local default_ver="${cands[$((n - 1))]}"
+
+    print_version_choices "$label" "$cur" "$skew_note" "${cands[@]}"
+    echo "  [s] Skip ${label}"
+
+    local choice
+    while true; do
+        read -r -p "Select ${label} version [1-${n}, s=skip, Enter=${default_ver}]: " choice || die "Upgrade aborted (EOF on input)."
+        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+        if [ -z "$choice" ]; then
+            PICKED_VERSION="$default_ver"
+            return 0
+        fi
+        case "$choice" in
+            s|S|skip|SKIP)
+                PICKED_VERSION="SKIP"
+                return 0
+                ;;
+        esac
+        if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "$n" ]; then
+            PICKED_VERSION="${cands[$((choice - 1))]}"
+            return 0
+        fi
+        echo "Invalid selection '${choice}'. Enter 1-${n}, 's' to skip, or press Enter for ${default_ver}."
+    done
+}
+
+warn_if_major_jumps() {
+    local any_major=0
+    if [ "$TRAEFIK_ACTION" = "upgrade" ] && is_major_jump "$CUR_TRAEFIK_TAG" "$TARGET_TRAEFIK_TAG"; then
+        warn "MAJOR Traefik upgrade selected (${CUR_TRAEFIK_TAG} -> ${TARGET_TRAEFIK_TAG}) — review CLI flags, RBAC, and breaking changes!"
+        any_major=1
+    fi
+    if [ "$MS_ACTION" = "upgrade" ] && is_major_jump "$CUR_MS_VER" "$TARGET_MS_VER"; then
+        warn "MAJOR metrics-server upgrade selected (${CUR_MS_VER} -> ${TARGET_MS_VER}) — review breaking changes!"
+        any_major=1
+    fi
+    return 0
+}
+
+interactive_pick_versions() {
+    # 1. K3s picker FIRST (because K3s choice determines kubectl's effective cluster minor!)
+    if [ "$K3S_ACTION" = "upgrade" ] && [ -z "$PIN_K3S_VER" ]; then
+        local prev_eff_minor="$EFFECTIVE_CLUSTER_MINOR"
+        local sn=""
+        [ "$K3S_MASTER_NEEDS_UPDATE" -eq 0 ] && [ "$K3S_ANY_WORKER_NEEDS_UPDATE" -eq 1 ] && sn="aligns skewed workers to master"
+        prompt_pick_version "k3s" "$CUR_K3S_VER" "$sn" "${K3S_CANDIDATES[@]}"
+        if [ "$PICKED_VERSION" = "SKIP" ]; then
+            K3S_ACTION="skipped"
+            TARGET_K3S_VER="-"
+            recompute_k3s_flags_for_target "-"
+        else
+            TARGET_K3S_VER="$PICKED_VERSION"
+            recompute_k3s_flags_for_target "$TARGET_K3S_VER"
+        fi
+        # Re-resolve kubectl ceiling & +-1 minor skew window if effective cluster minor changed
+        if [ "$EFFECTIVE_CLUSTER_MINOR" != "$prev_eff_minor" ]; then
+            if [ "$DO_KUBECTL" -eq 1 ]; then
+                log "Effective cluster minor changed (1.${prev_eff_minor} -> 1.${EFFECTIVE_CLUSTER_MINOR}); re-resolving kubectl..."
+            fi
+            resolve_kubectl_for_effective_minor "$EFFECTIVE_CLUSTER_MINOR"
+        fi
+    fi
+
+    # 2. Traefik picker
+    if [ "$TRAEFIK_ACTION" = "upgrade" ] && [ -z "$PIN_TRAEFIK_VER" ]; then
+        prompt_pick_version "traefik" "$CUR_TRAEFIK_TAG" "" "${TRAEFIK_CANDIDATES[@]}"
+        if [ "$PICKED_VERSION" = "SKIP" ]; then
+            TRAEFIK_ACTION="skipped"
+            TARGET_TRAEFIK_TAG="-"
+        else
+            TARGET_TRAEFIK_TAG="$PICKED_VERSION"
+        fi
+    fi
+
+    # 3. metrics-server picker
+    if [ "$MS_ACTION" = "upgrade" ] && [ -z "$PIN_MS_VER" ]; then
+        prompt_pick_version "metrics-server" "$CUR_MS_VER" "" "${MS_CANDIDATES[@]}"
+        if [ "$PICKED_VERSION" = "SKIP" ]; then
+            MS_ACTION="skipped"
+            TARGET_MS_VER="-"
+        else
+            TARGET_MS_VER="$PICKED_VERSION"
+        fi
+    fi
+
+    # 4. kubectl picker (using post-K3s effective cluster minor)
+    if [ "$KUBECTL_ACTION" = "upgrade" ] && [ -z "$PIN_KUBECTL_VER" ]; then
+        prompt_pick_version "kubectl" "$CUR_KUBECTL_VER" "" "${KUBECTL_CANDIDATES[@]}"
+        if [ "$PICKED_VERSION" = "SKIP" ]; then
+            KUBECTL_ACTION="skipped"
+            TARGET_KUBECTL_VER="-"
+        else
+            TARGET_KUBECTL_VER="$PICKED_VERSION"
+        fi
+    fi
+}
+
+print_confirmed_selection() {
+    echo ""
+    echo "========================================================================"
+    echo " Confirmed Upgrade Selection"
+    echo "========================================================================"
+    [ "$K3S_ACTION" = "upgrade" ] && printf '  - %-15s %s -> %s\n' "k3s:" "$CUR_K3S_VER" "$TARGET_K3S_VER"
+    if [ "$TRAEFIK_ACTION" = "upgrade" ]; then
+        local mnote=""
+        is_major_jump "$CUR_TRAEFIK_TAG" "$TARGET_TRAEFIK_TAG" && mnote="  [MAJOR - review flags/RBAC/breaking changes]"
+        printf '  - %-15s %s -> %s%s\n' "traefik:" "$CUR_TRAEFIK_TAG" "$TARGET_TRAEFIK_TAG" "$mnote"
+    fi
+    if [ "$MS_ACTION" = "upgrade" ]; then
+        local mnote=""
+        is_major_jump "$CUR_MS_VER" "$TARGET_MS_VER" && mnote="  [MAJOR - review breaking changes]"
+        printf '  - %-15s %s -> %s%s\n' "metrics-server:" "$CUR_MS_VER" "$TARGET_MS_VER" "$mnote"
+    fi
+    [ "$KUBECTL_ACTION" = "upgrade" ] && printf '  - %-15s %s -> %s\n' "kubectl:" "$CUR_KUBECTL_VER" "$TARGET_KUBECTL_VER"
+    echo "========================================================================"
+    warn_if_major_jumps
 }
 
 # ---------------------------------------------------------------------------
@@ -1871,7 +2260,7 @@ upgrade_workers() {
 }
 
 # ---------------------------------------------------------------------------
-# Phase 3 — Ecosystem Updates (Traefik v3.x & metrics-server)
+# Phase 3 — Ecosystem Updates (Traefik & metrics-server)
 # ---------------------------------------------------------------------------
 prepull_image_on_infra() {
     local img="$1"
@@ -2228,6 +2617,8 @@ main() {
     print_upgrade_plan
 
     if [ "$DRY_RUN" -eq 1 ]; then
+        print_available_versions_summary
+        echo ""
         log "Dry-run complete (--check): no changes were made."
         exit 0
     fi
@@ -2239,12 +2630,24 @@ main() {
     fi
 
     if [ "$AUTO_YES" -ne 1 ]; then
+        interactive_pick_versions
+
+        if [ "$K3S_ACTION" != "upgrade" ] && [ "$TRAEFIK_ACTION" != "upgrade" ] && \
+           [ "$MS_ACTION" != "upgrade" ] && [ "$KUBECTL_ACTION" != "upgrade" ]; then
+            log "All components skipped or up-to-date. Nothing to do."
+            exit 0
+        fi
+
+        print_confirmed_selection
+
         local confirm
-        read -r -p "Proceed with upgrade? [y/N]: " confirm
+        read -r -p "Proceed with upgrade? [y/N]: " confirm || confirm=""
         if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
             echo "Upgrade aborted by user."
             exit 0
         fi
+    else
+        warn_if_major_jumps
     fi
 
     # Cache workstation sudo credentials upfront ONLY when kubectl will be updated

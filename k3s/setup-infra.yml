@@ -34,7 +34,7 @@
         node-role.kubernetes.io/infra=true:NoSchedule --overwrite
       changed_when: false
 
-    - name: Resolve compatible Traefik v3.x.y and metrics-server versions (preserves live pins on re-runs)
+    - name: Resolve latest stable Traefik and metrics-server versions (preserves live pins on re-runs)
       ansible.builtin.command:
         argv:
           - python3
@@ -71,19 +71,14 @@
                     return ""
                 return img.rsplit(":", 1)[1]
 
-            def discover_traefik_v3():
-                pat = re.compile(r"^v(3)\.(\d+)\.(\d+)$")
+            def discover_traefik():
+                pat = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
                 try:
-                    _, _, body = fetch("https://hub.docker.com/v2/repositories/library/traefik/tags?ordering=last_updated&page_size=100&name=v3.")
-                    best = None
-                    for item in json.loads(body).get("results", []):
-                        m = pat.match(item.get("name", ""))
-                        if m:
-                            key = tuple(int(x) for x in m.groups())
-                            if best is None or key > best[0]:
-                                best = (key, m.group(0))
-                    if best:
-                        return best[1]
+                    _, hdrs, _ = fetch("https://github.com/traefik/traefik/releases/latest", method="HEAD", follow=False)
+                    loc = hdrs.get("Location", "")
+                    tag = loc.strip().rstrip("/").split("/")[-1]
+                    if pat.match(tag):
+                        return tag
                 except Exception:
                     pass
                 _, _, atom = fetch("https://github.com/traefik/traefik/releases.atom")
@@ -106,7 +101,7 @@
                                 best = (key, m.group(0))
                 if best:
                     return best[1]
-                raise RuntimeError("Could not discover Traefik v3.x.y tag; pass -e traefik_version=v3.X.Y")
+                raise RuntimeError("Could not discover Traefik release tag; pass -e traefik_version=vX.Y.Z")
 
             def discover_metrics_server():
                 pat = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
@@ -139,8 +134,10 @@
             pin_t = os.environ.get("PIN_TRAEFIK", "").strip()
             pin_m = os.environ.get("PIN_MS", "").strip()
 
-            if pin_t and not re.match(r"^v3\.\d+\.\d+$", pin_t):
-                sys.exit("Invalid traefik_version '" + pin_t + "' (expected v3.X.Y)")
+            if pin_t and not re.match(r"^v\d+\.\d+\.\d+$", pin_t):
+                sys.exit("Invalid traefik_version '" + pin_t + "' (expected vX.Y.Z)")
+            if pin_t and tuple(int(x) for x in pin_t[1:].split(".")[:2]) < (3, 1):
+                print("WARNING: traefik.yaml uses EndpointSlices RBAC; Traefik < 3.1 may fail RBAC checks.", file=sys.stderr)
             if pin_m and not re.match(r"^v\d+\.\d+\.\d+$", pin_m):
                 sys.exit("Invalid metrics_server_version '" + pin_m + "' (expected vX.Y.Z)")
 
@@ -148,7 +145,7 @@
                 t_ver = pin_t
             else:
                 lt = live_tag("traefik", "traefik")
-                t_ver = lt if re.match(r"^v3\.\d+\.\d+$", lt) else discover_traefik_v3()
+                t_ver = lt if re.match(r"^v\d+\.\d+\.\d+$", lt) else discover_traefik()
 
             if pin_m:
                 m_ver = pin_m

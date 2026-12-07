@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
     echo "Usage: $0 [-h|--help]"
-    echo "Display live OS & K3s health across every node in hosts.ini [pis]"
+    echo "Display live OS, K3s health, and installed component versions across every node in hosts.ini [pis]"
     echo "(including agentless control-plane nodes excluded from 'kubectl top nodes')."
     echo "Requires no sudo and no extra packages on the Pis."
 }
@@ -58,7 +58,12 @@ else
 fi
 disk="$(df --output=pcent / 2>/dev/null | awk '\''NR==2 {gsub(/[[:space:]]/, ""); print}'\'' || true)"
 disk="${disk:-N/A}"
-printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$k3s" "$load" "$ram" "$swap" "$temp" "$disk"
+k3s_ver="-"
+if command -v k3s >/dev/null 2>&1; then
+    k3s_ver="$(k3s --version 2>/dev/null | awk '\''NR==1 {print $3}'\'' || true)"
+    k3s_ver="${k3s_ver:-"-"}"
+fi
+printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$k3s" "$load" "$ram" "$swap" "$temp" "$disk" "$k3s_ver"
 '
 
 pids=()
@@ -67,6 +72,7 @@ for i in "${!NODE_NAMES[@]}"; do
     node_host="${NODE_HOSTS[$i]}"
     node_user="${NODE_USERS[$i]}"
     out_file="${TMP_DIR}/${i}.out"
+    ver_file="${TMP_DIR}/${i}.ver"
 
     (
         set +e
@@ -76,7 +82,11 @@ for i in "${!NODE_NAMES[@]}"; do
         rc=$?
         row="${row##*$'\n'}"
         if [ "$rc" -eq 0 ] && [ -n "$row" ]; then
-            printf '%s\t%s\n' "$node_name" "$row" > "$out_file"
+            IFS=$'\t' read -r f_k3s f_load f_ram f_swap f_temp f_disk f_k3s_ver <<< "$row"
+            # Keep node table strictly 7 columns; store version metadata separately
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$node_name" "$f_k3s" "$f_load" "$f_ram" "$f_swap" "$f_temp" "$f_disk" > "$out_file"
+            printf '%s\t%s\t%s\n' "$node_name" "$f_k3s" "${f_k3s_ver:--}" > "$ver_file"
             exit 0
         else
             printf '%s\tUNREACHABLE\t-\t-\t-\t-\t-\n' "$node_name" > "$out_file"
@@ -126,11 +136,133 @@ END {
 }
 '
 
+# ---------------------------------------------------------------------------
+# Compact Installed Versions Summary (zero sudo, zero python3, bounded <=5s)
+# ---------------------------------------------------------------------------
+print_installed_versions() {
+    local srv_ver="" srv_cnt=0 agt_cnt=0 server_active=0
+    local k3s_nodes=() k3s_vers=()
+    local i vf n role ver
+    for i in "${!NODE_NAMES[@]}"; do
+        vf="${TMP_DIR}/${i}.ver"
+        [ -f "$vf" ] || continue
+        IFS=$'\t' read -r n role ver < "$vf"
+        if [[ "$role" == server:* ]]; then
+            srv_cnt=$((srv_cnt + 1))
+            [ "$role" = "server:active" ] && server_active=1
+            [ -n "$ver" ] && [ "$ver" != "-" ] && srv_ver="$ver"
+            if [ -n "$ver" ] && [ "$ver" != "-" ]; then
+                k3s_nodes+=("$n")
+                k3s_vers+=("$ver")
+            fi
+        elif [[ "$role" == agent:* ]]; then
+            agt_cnt=$((agt_cnt + 1))
+            if [ -n "$ver" ] && [ "$ver" != "-" ]; then
+                k3s_nodes+=("$n")
+                k3s_vers+=("$ver")
+            fi
+        fi
+    done
+
+    echo ""
+    echo "Installed Versions:"
+    if [ "${#k3s_vers[@]}" -eq 0 ]; then
+        echo "  K3s:             not installed"
+    else
+        local ref_ver="${srv_ver:-${k3s_vers[0]}}"
+        local skewed=()
+        for i in "${!k3s_vers[@]}"; do
+            if [ "${k3s_vers[$i]}" != "$ref_ver" ]; then
+                skewed+=("${k3s_nodes[$i]}=${k3s_vers[$i]}")
+            fi
+        done
+        if [ "${#skewed[@]}" -eq 0 ]; then
+            echo "  K3s:             ${ref_ver} (${srv_cnt} server, ${agt_cnt} agent(s))"
+        else
+            echo "  K3s:             ${ref_ver} (${srv_cnt} server, ${agt_cnt} agent(s); SKEW: ${skewed[*]})"
+        fi
+    fi
+
+    local kctl_bin="" kctl_ver="not installed"
+    kctl_bin="$(command -v kubectl || true)"
+    if [ -n "$kctl_bin" ]; then
+        kctl_ver="$("$kctl_bin" version --client -o json 2>/dev/null \
+            | sed -n 's/.*"gitVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            | awk 'NR==1 {print}' || true)"
+        kctl_ver="${kctl_ver:-unknown}"
+    fi
+
+    if [ "$server_active" -eq 1 ] && [ -n "$kctl_bin" ]; then
+        local kctl_args=()
+        local have_cfg=1
+        if [ -n "${KUBECONFIG:-}" ]; then
+            # Honor KUBECONFIG natively (supports colon-separated paths)
+            :
+        elif [ -r "${HOME}/.kube/config" ]; then
+            :
+        elif [ -r "${SCRIPT_DIR}/../k3s/k3s.yaml" ]; then
+            kctl_args=(--kubeconfig "${SCRIPT_DIR}/../k3s/k3s.yaml")
+        else
+            have_cfg=0
+        fi
+
+        if [ "$have_cfg" -eq 0 ]; then
+            echo "  Cluster add-ons: unavailable (no kubeconfig found)"
+        else
+            local deps_out=""
+            local timeout_prefix=()
+            command -v timeout >/dev/null 2>&1 && timeout_prefix=(timeout 5)
+            if deps_out="$(${timeout_prefix[@]+"${timeout_prefix[@]}"} "$kctl_bin" ${kctl_args[@]+"${kctl_args[@]}"} \
+                get deployment -A --request-timeout=3s \
+                -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}={.spec.template.spec.containers[0].image}{"\n"}{end}' \
+                2>/dev/null)"; then
+                local traefik_ver="not installed" ms_ver="not installed"
+                local coredns_ver="" localpath_ver=""
+                local line dep img tag
+                while IFS= read -r line; do
+                    [ -n "$line" ] || continue
+                    dep="${line%%=*}"
+                    img="${line#*=}"
+                    img="${img%%@*}"
+                    if [[ "${img##*/}" == *:* ]]; then
+                        tag="${img##*:}"
+                    else
+                        tag="${img:+latest}"
+                    fi
+                    case "$dep" in
+                        traefik/traefik) traefik_ver="$tag" ;;
+                        kube-system/metrics-server) ms_ver="$tag" ;;
+                        kube-system/coredns) coredns_ver="$tag" ;;
+                        kube-system/local-path-provisioner) localpath_ver="$tag" ;;
+                    esac
+                done <<< "$deps_out"
+                echo "  Traefik:         ${traefik_ver}"
+                echo "  metrics-server:  ${ms_ver}"
+                local bundled_str=""
+                [ -n "$coredns_ver" ] && bundled_str="coredns=${coredns_ver}"
+                [ -n "$localpath_ver" ] && bundled_str="${bundled_str:+${bundled_str}, }local-path=${localpath_ver}"
+                [ -n "$bundled_str" ] && echo "  Bundled add-ons: ${bundled_str}"
+            else
+                echo "  Cluster add-ons: unavailable (cluster API unreachable)"
+            fi
+        fi
+    elif [ "$server_active" -eq 1 ]; then
+        echo "  Cluster add-ons: unavailable (kubectl not installed)"
+    fi
+
+    echo "  kubectl:         ${kctl_ver}"
+}
+
 reachable=$(( ${#NODE_NAMES[@]} - failures ))
 echo ""
 if [ "$failures" -eq 0 ]; then
     echo "Nodes: ${reachable}/${#NODE_NAMES[@]} reachable"
 else
     echo "Nodes: ${reachable}/${#NODE_NAMES[@]} reachable (${failures} unreachable)" >&2
+fi
+
+print_installed_versions
+
+if [ "$failures" -gt 0 ]; then
     exit 1
 fi

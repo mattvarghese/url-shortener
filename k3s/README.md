@@ -596,6 +596,9 @@ ansible-playbook k3s/uninstall-k3s.yml -e undo_hardening=false
 
 # Non-interactive confirmation (e.g., scripted reset)
 ansible-playbook k3s/uninstall-k3s.yml -e confirm_uninstall=true
+
+# Clean up local kubeconfig if you moved k3s/k3s.yaml to ~/.kube/config (not removed automatically)
+rm -f ~/.kube/config
 ```
 
 ---
@@ -666,6 +669,21 @@ kubectl top nodes
 All 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` (with `pi-09` labeled `infra`; `pi-10` is a pure control-plane server with `disable-agent: true`, so it serves the API without registering as a schedulable node), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
 
 *(If you prefer not to overwrite `~/.kube/config`, run `export KUBECONFIG="$(pwd)/k3s/k3s.yaml"` instead—`install-k3s.yml` already sets `0600` permissions on `k3s/k3s.yaml`.)*
+
+### 6. Uninstalling everything in Phase 2 (optional)
+If you ever want to tear down the entire K3s cluster and roll all nodes back to the end of Phase 1 (`pi-cluster/`):
+
+```bash
+ansible-playbook k3s/uninstall-k3s.yml
+```
+- **Safety prompt:** Without extra flags, Play 1 pauses and asks you to type `yes` to confirm (pressing Enter, typing anything else, or `Ctrl+C` then `a` safely aborts before touching any Pi).
+- **Optional flags:**
+  - `-e confirm_uninstall=true` — skips the interactive `yes` prompt (useful for unattended/scripted teardowns).
+  - `-e undo_hardening=false` — uninstalls K3s, infra pods, and `zram`, while leaving `pre-k3s-hardening.yml` (`gpu_mem=16`, Docker disabled, `journald` cap) in place.
+- **Manual kubeconfig cleanup:** `uninstall-k3s.yml` deletes `k3s/k3s.yaml` automatically, but intentionally does **not** touch `~/.kube/config` in case you manage other clusters there. If you moved `k3s/k3s.yaml` to `~/.kube/config` in Step 5, remove it manually:
+  ```bash
+  rm -f ~/.kube/config
+  ```
 
 ---
 

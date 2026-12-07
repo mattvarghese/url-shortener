@@ -661,16 +661,17 @@ ansible-playbook k3s/setup-infra.yml
 ```
 This ensures `pi-09` is labeled and tainted as your dedicated infra/edge node, deploys Traefik v3.8 bound to ports `80`/`443` on `pi-09.lan`, deploys Kustomized `metrics-server` v0.8.1 atomically pinned to `pi-09`, and waits for both pods to become Ready.
 
-### 5. Verify with `kubectl`
+### 5. Verify with `kubectl` and `status.sh`
 ```bash
 mkdir -p ~/.kube
 mv k3s/k3s.yaml ~/.kube/config
 chmod 600 ~/.kube/config
+./pi-cluster/status.sh
 kubectl get nodes
 kubectl get pods -A -o wide
 kubectl top nodes
 ```
-All 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` (with `pi-09` labeled `infra`; `pi-10` is a pure control-plane server with `disable-agent: true`, so it serves the API without registering as a schedulable node), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
+`./pi-cluster/status.sh` should report all 10 Pis reachable (`pi-10.lan` as `server:active` with `zram`, `pi-01.lan`–`pi-09.lan` as `agent:active`), all 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` in `kubectl get nodes` (with `pi-09` labeled `infra`; `pi-10` is a pure control-plane server with `disable-agent: true`, so it serves the API without registering as a schedulable node), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
 
 *(If you prefer not to overwrite `~/.kube/config`, run `export KUBECONFIG="$(pwd)/k3s/k3s.yaml"` instead—`install-k3s.yml` already sets `0600` permissions on `k3s/k3s.yaml`.)*
 

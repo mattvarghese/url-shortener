@@ -38,7 +38,7 @@ Sets up the physical network, flashes Ubuntu 26.04 Server (`arm64`) onto a base 
 Turns the hardened Raspberry Pi 3B nodes into a memory-tuned K3s cluster using a 3-tier node split designed for 1 GB RAM boards:
 
 - **Control plane (`[k3s_master]`):** Runs a pure headless `k3s server` (`disable-agent: true`, `egress-selector-mode: pod`, `disable-helm-controller: true`, `tls-san` for the master's LAN address, default Traefik/ServiceLB/`metrics-server` disabled, plus `zram` compressed RAM swap tuned with `vm.swappiness=100` and `vm.page-cluster=0`) so no local `kubelet`/`containerd` or pods starve the 1 GB master.
-- **Infra / Edge (`[k3s_infra]`):** Dedicated worker node pre-tainted at join time (labeled by `setup-infra.yml`) running **Traefik v3.8** (bound directly to ports `80`/`443` via `hostNetwork`) and **`metrics-server` v0.8.1** (deployed atomically via Kustomize), keeping ingress and metrics off the master and compute nodes.
+- **Infra / Edge (`[k3s_infra]`):** Dedicated worker node pre-tainted at join time (labeled by `setup-infra.yml`) running **Traefik v3** (latest compatible `v3.x.y`, bound directly to ports `80`/`443` via `hostNetwork`) and latest stable **`metrics-server`** (deployed atomically via Kustomize), keeping ingress and metrics off the master and compute nodes.
 - **Compute workers (remaining `[k3s_workers]`):** Dedicated to application workloads with workers pinned to the master's exact K3s version and kubelet memory reservation/eviction guardrails (`system-reserved=memory=100Mi`, `kube-reserved=memory=100Mi`, `eviction-hard=memory.available<100Mi,nodefs.available<10%`).
 
 - **Full walkthrough & prerequisites:** [`k3s/README.md`](k3s/README.md)
@@ -46,7 +46,7 @@ Turns the hardened Raspberry Pi 3B nodes into a memory-tuned K3s cluster using a
   ```bash
   ansible-playbook k3s/pre-k3s-hardening.yml   # cgroups, vxlan/zram module check (conditional extra-modules fallback), stop Docker/containerd, gpu_mem=16, disk swap off, journald cap, staggered reboots
   ansible-playbook k3s/install-k3s.yml         # lean K3s server + version-pinned workers (serial batches of 3) + fetch 0600 kubeconfig
-  ansible-playbook k3s/setup-infra.yml         # label/taint infra node + deploy Traefik v3.8 & Kustomized metrics-server v0.8.1 from k3s/infra/
+  ansible-playbook k3s/setup-infra.yml         # label/taint infra node + deploy latest compatible Traefik v3.x & Kustomized metrics-server from k3s/infra/
   ./pi-cluster/update-k3s.sh                   # interactive in-place upgrade of K3s, Traefik, metrics-server, & kubectl (checkpoint + --rollback)
   ansible-playbook k3s/uninstall-k3s.yml       # optional full Phase 2 rollback (K3s, zram, k3s/k3s.yaml, & hardening; pass -e undo_hardening=false to keep hardening)
   ```

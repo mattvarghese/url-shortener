@@ -4,7 +4,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TRAEFIK_MANIFEST="${REPO_ROOT}/k3s/infra/traefik.yaml"
-SETUP_INFRA_PLAYBOOK="${REPO_ROOT}/k3s/setup-infra.yml"
 MS_KUSTOMIZE_DIR="${REPO_ROOT}/k3s/infra/metrics-server"
 
 BACKUP_ROOT="${K3S_BACKUP_ROOT:-${HOME}/.local/share/pi-cluster-k3s-backups}"
@@ -16,7 +15,6 @@ DRY_RUN=0
 AUTO_YES=0
 STAGGER_SECONDS=60
 DRAIN_INFRA=0
-REPO_SYNC=1
 AUTO_ROLLBACK=1
 ONLY_CSV=""
 SKIP_CSV=""
@@ -124,8 +122,6 @@ Options:
       --stagger <seconds>        Seconds between node restarts (default: 60, min: 60)
       --drain-infra              Also drain [k3s_infra] node during agent upgrade
                                  (default skips drain on infra node to avoid ingress outage)
-      --no-repo-sync             Do not update k3s/infra/traefik.yaml or
-                                 k3s/setup-infra.yml after successful infra rollout
       --no-auto-rollback         Do not auto-rollback on phase failure (for debugging)
       --rollback [latest|<dir>]  Roll back cluster/workstation from a saved checkpoint
 
@@ -261,7 +257,7 @@ parse_args() {
                 shift
                 ;;
             --no-repo-sync)
-                REPO_SYNC=0
+                # Backwards-compatible no-op: tracked repo files are now version-agnostic and never modified
                 shift
                 ;;
             --no-auto-rollback)
@@ -841,7 +837,7 @@ detect_local_arch() {
 }
 
 # ---------------------------------------------------------------------------
-# Repo Manifest Sync Helpers (Strict Anchored Python Replacements)
+# Staged Manifest Image Helper (Never modifies tracked repo files)
 # ---------------------------------------------------------------------------
 update_traefik_manifest_file() {
     local src="$1" dst="$2" new_tag="$3"
@@ -856,21 +852,6 @@ if count != 1:
     raise SystemExit(f"Expected exactly 1 traefik image line in {src}, matched {count}")
 dst.write_text(new_text)
 ' "$src" "$dst" "$new_tag"
-}
-
-update_setup_infra_ms_version() {
-    local file="$1" new_ver="$2"
-    python3 -c '
-import pathlib, re, sys
-
-p, ver = pathlib.Path(sys.argv[1]), sys.argv[2]
-text = p.read_text()
-pattern = re.compile(r"(^\s*metrics_server_version:\s*\")([^\"]+)(\")", re.MULTILINE)
-new_text, count = pattern.subn(rf"\g<1>{ver}\g<3>", text)
-if count != 1:
-    raise SystemExit(f"Expected exactly 1 metrics_server_version line in {p}, matched {count}")
-p.write_text(new_text)
-' "$file" "$new_ver"
 }
 
 # ---------------------------------------------------------------------------
@@ -1330,16 +1311,6 @@ print_upgrade_plan() {
         echo "Infra worker(s):  ${INFRA_NAMES[*]} (${infra_drain_note})"
     fi
     echo "Stagger:          ${STAGGER_SECONDS}s between node restarts"
-    if [ "$REPO_SYNC" -eq 1 ]; then
-        local sync_files=()
-        [ "$TRAEFIK_ACTION" = "upgrade" ] && sync_files+=("k3s/infra/traefik.yaml")
-        [ "$MS_ACTION" = "upgrade" ] && sync_files+=("k3s/setup-infra.yml")
-        if [ "${#sync_files[@]}" -gt 0 ]; then
-            echo "Repo sync:        ${sync_files[*]} (updated ONLY after rollout succeeds; --no-repo-sync to skip)"
-        fi
-    else
-        echo "Repo sync:        disabled (--no-repo-sync)"
-    fi
     echo "Checkpoint root:  ${BACKUP_ROOT} (and ${REMOTE_BACKUP_ROOT} on Pis, keeping last ${MAX_BACKUPS})"
     echo "========================================================================"
 }
@@ -1467,9 +1438,8 @@ init_checkpoint() {
     CKPT_TARGET_KUBECTL_VER="$TARGET_KUBECTL_VER"
     CKPT_KUBECTL_PATH="$KUBECTL_BIN_PATH"
 
-    # Snapshot clean repo manifests (used for clean rollback instead of raw kubectl exports)
+    # Snapshot clean repo manifests (used for clean offline rollback instead of raw kubectl exports)
     cp -p "$TRAEFIK_MANIFEST" "${CKPT_DIR}/repo/traefik.yaml"
-    cp -p "$SETUP_INFRA_PLAYBOOK" "${CKPT_DIR}/repo/setup-infra.yml"
     cp -p "${MS_KUSTOMIZE_DIR}/kustomization.yaml" "${CKPT_DIR}/repo/metrics-server/kustomization.yaml"
     cp -p "${MS_KUSTOMIZE_DIR}/metrics-server-patch.yaml" "${CKPT_DIR}/repo/metrics-server/metrics-server-patch.yaml"
 
@@ -1632,12 +1602,8 @@ rollback_traefik() {
         rm -f "$tmp_rb"
         master_ssh "sudo k3s kubectl rollout status deployment/traefik -n traefik --timeout=420s"
     fi
-    if [ "$CKPT_REPO_TRAEFIK_SYNCED" = "1" ]; then
-        cp -p "${CKPT_DIR}/repo/traefik.yaml" "$TRAEFIK_MANIFEST"
-        CKPT_REPO_TRAEFIK_SYNCED="0"
-        log "Restored ${TRAEFIK_MANIFEST}."
-    fi
     CKPT_TRAEFIK_UPGRADED="0"
+    CKPT_REPO_TRAEFIK_SYNCED="0"
     save_checkpoint_env
 }
 
@@ -1655,12 +1621,8 @@ rollback_metrics_server() {
         master_ssh "sudo rm -rf '${remote_ms}'"
         master_ssh "sudo k3s kubectl rollout status deployment/metrics-server -n kube-system --timeout=420s"
     fi
-    if [ "$CKPT_REPO_MS_SYNCED" = "1" ]; then
-        cp -p "${CKPT_DIR}/repo/setup-infra.yml" "$SETUP_INFRA_PLAYBOOK"
-        CKPT_REPO_MS_SYNCED="0"
-        log "Restored ${SETUP_INFRA_PLAYBOOK}."
-    fi
     CKPT_MS_UPGRADED="0"
+    CKPT_REPO_MS_SYNCED="0"
     save_checkpoint_env
 }
 
@@ -1953,12 +1915,6 @@ upgrade_traefik() {
         die "Traefik rollout failed (--no-auto-rollback set). Run '$0 --rollback ${CKPT_DIR}' to revert."
     fi
 
-    if [ "$REPO_SYNC" -eq 1 ]; then
-        cp -p "$rendered" "$TRAEFIK_MANIFEST"
-        CKPT_REPO_TRAEFIK_SYNCED="1"
-        save_checkpoint_env
-        log "Synced ${TRAEFIK_MANIFEST} -> ${TARGET_TRAEFIK_TAG}."
-    fi
     log "Traefik upgraded cleanly to ${TARGET_TRAEFIK_TAG}."
 }
 
@@ -2011,12 +1967,6 @@ upgrade_metrics_server() {
         die "metrics-server rollout failed (--no-auto-rollback set). Run '$0 --rollback ${CKPT_DIR}' to revert."
     fi
 
-    if [ "$REPO_SYNC" -eq 1 ]; then
-        update_setup_infra_ms_version "$SETUP_INFRA_PLAYBOOK" "$TARGET_MS_VER"
-        CKPT_REPO_MS_SYNCED="1"
-        save_checkpoint_env
-        log "Synced ${SETUP_INFRA_PLAYBOOK} -> ${TARGET_MS_VER}."
-    fi
     log "metrics-server upgraded cleanly to ${TARGET_MS_VER}."
 }
 
@@ -2090,9 +2040,6 @@ post_upgrade_verify() {
     echo " Cluster upgrade complete!"
     echo " Checkpoint saved: ${CKPT_DIR}"
     echo " To roll back:     $0 --rollback ${CKPT_DIR}"
-    if [ "$CKPT_REPO_TRAEFIK_SYNCED" = "1" ] || [ "$CKPT_REPO_MS_SYNCED" = "1" ]; then
-        echo " Repo files synced: review changes with 'git diff'"
-    fi
     echo "========================================================================"
 }
 
@@ -2124,14 +2071,14 @@ run_rollback_mode() {
     [ "$CKPT_KUBECTL_UPGRADED" = "1" ] && echo " - kubectl:       ${CKPT_TARGET_KUBECTL_VER} -> ${CKPT_OLD_KUBECTL_VER}"
     if [ "$CKPT_MS_UPGRADED" = "1" ]; then
         if [ "$CKPT_MASTER_UPGRADED" = "1" ]; then
-            echo " - metrics-server:${CKPT_TARGET_MS_VER} -> ${CKPT_OLD_MS_VER} (restored via state.db + repo sync revert)"
+            echo " - metrics-server:${CKPT_TARGET_MS_VER} -> ${CKPT_OLD_MS_VER} (restored via state.db)"
         else
             echo " - metrics-server:${CKPT_TARGET_MS_VER} -> ${CKPT_OLD_MS_VER} (offline kustomize)"
         fi
     fi
     if [ "$CKPT_TRAEFIK_UPGRADED" = "1" ]; then
         if [ "$CKPT_MASTER_UPGRADED" = "1" ]; then
-            echo " - traefik:       ${CKPT_TARGET_TRAEFIK_TAG} -> ${CKPT_OLD_TRAEFIK_TAG} (restored via state.db + repo sync revert)"
+            echo " - traefik:       ${CKPT_TARGET_TRAEFIK_TAG} -> ${CKPT_OLD_TRAEFIK_TAG} (restored via state.db)"
         else
             echo " - traefik:       ${CKPT_TARGET_TRAEFIK_TAG} -> ${CKPT_OLD_TRAEFIK_TAG}"
         fi

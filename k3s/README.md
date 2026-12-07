@@ -4,7 +4,7 @@
 This directory contains four Ansible playbooks and an `infra/` manifests folder:
 - `pre-k3s-hardening.yml` — prepares every Pi 3B node before K3s is installed.
 - `install-k3s.yml` — installs the lean K3s control plane on one master and version-pinned agents on the rest.
-- `setup-infra.yml` — labels/taints the dedicated infra node and deploys Traefik v3.8 + Kustomized `metrics-server` v0.8.1 from `infra/`.
+- `setup-infra.yml` — labels/taints the dedicated infra node and deploys the latest compatible Traefik v3 (`v3.x.y`) + Kustomized `metrics-server` from `infra/`.
 - `uninstall-k3s.yml` — idempotent Phase 2 undo playbook that cleanly removes K3s, `zram`, `k3s/k3s.yaml`, and (by default) pre-K3s hardening to roll the cluster back to the end of Phase 1.
 
 Inventory groups come from `../hosts.ini`:
@@ -346,7 +346,7 @@ This playbook is structured as **three sequential plays**:
 - **`egress-selector-mode: pod`**: Required whenever `disable-agent: true` is used so `kube-apiserver` can tunnel egress traffic over worker agent tunnels to pod IPs/Services (such as `metrics-server` for `kubectl top` and admission webhooks). Without it, `kubectl top` fails with `ServiceUnavailable` / timeout.
 - **`disable-helm-controller: true`**: Since all bundled Helm addons are disabled, turning off K3s's built-in Helm controller saves another **~30–50 MB RAM** on the 1 GB master.
 - **`tls-san`**: Bakes the master's LAN endpoint (e.g., `pi-10.lan`, plus `ansible_host` if different) into the API server TLS certificate so remote `kubectl` and workers verify TLS cleanly without `x509` SAN errors. *(Note: if adding `tls-san` to an already-installed cluster, clear the cached serving cert on the master before restarting K3s: `sudo k3s kubectl -n kube-system delete secret k3s-serving && sudo rm -f /var/lib/rancher/k3s/server/tls/dynamic-cert.json && sudo systemctl restart k3s`.)*
-- **`disable: [traefik, servicelb, metrics-server]`**: Prevents K3s from deploying bundled addons; `setup-infra.yml` deploys Traefik v3.8 and `metrics-server` v0.8.1 onto `pi-09.lan` instead.
+- **`disable: [traefik, servicelb, metrics-server]`**: Prevents K3s from deploying bundled addons; `setup-infra.yml` deploys Traefik v3 and `metrics-server` onto `pi-09.lan` instead.
 
 #### Tasks 1.8–1.10 — Install K3s server, restart on config change, and ensure running
 ```yaml
@@ -537,13 +537,13 @@ This playbook is structured as **three sequential plays**:
 Keeps cluster infrastructure (Ingress + metrics) off the 1 GB master (`pi-10.lan`) by pinning it to the dedicated infra node (`[k3s_infra]` → `pi-09.lan`, the second coolest Pi), while keeping `pi-01`–`pi-08` purely for application workloads.
 
 ### Files in `k3s/infra/`
-- **`infra/traefik.yaml`** — Standard Kubernetes manifest for **Traefik v3.8** (`docker.io/library/traefik:v3.8`, default `IngressClass: traefik`):
+- **`infra/traefik.yaml`** — Version-agnostic Kubernetes manifest for **Traefik v3** (`docker.io/library/traefik:v3`, default `IngressClass: traefik`):
   - Pinned to `node-role.kubernetes.io/infra=true` with matching `NoSchedule` toleration.
   - Uses `hostNetwork: true` (`dnsPolicy: ClusterFirstWithHostNet`, `strategy: Recreate`) to bind directly to ports **80** and **443** on `pi-09.lan`—giving you one clean LAN entry point (`http://pi-09.lan/...`) without needing `servicelb` or MetalLB.
   - Omits `--providers.kubernetesingress.ingressclass` so `ingressclass.kubernetes.io/is-default-class: "true"` handles both explicit `ingressClassName: traefik` and unclassed `Ingress` objects.
   - Hardened container security context (`allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true` with an `emptyDir` mounted at `/tmp`, `drop: ["ALL"]`, `add: ["NET_BIND_SERVICE"]`) and least-privilege v3 RBAC (`discovery.k8s.io/endpointslices`, no legacy `endpoints`).
   - Health probe bound to `127.0.0.1:8080/ping` only (not exposed on LAN), with Pi 3B resource limits (`64Mi` request / `192Mi` limit).
-- **`infra/metrics-server/kustomization.yaml`** + **`infra/metrics-server/metrics-server-patch.yaml`** — Kustomize overlay applied atomically on top of upstream `metrics-server` (**`v0.8.1`**) to:
+- **`infra/metrics-server/kustomization.yaml`** + **`infra/metrics-server/metrics-server-patch.yaml`** — Version-agnostic Kustomize overlay applied atomically on top of upstream `metrics-server` `components.yaml` to:
   - Pin it to the `infra` node (`nodeSelector` + `toleration`) on first apply—never scheduling an unpatched pod onto compute workers and never flapping on re-runs.
   - Enable `--kubelet-insecure-tls` (required for K3s's self-signed kubelet certs) and `--metric-resolution=30s` (gentler CPU usage on Pi 3Bs).
   - Cap memory at `120Mi`.
@@ -553,7 +553,11 @@ Keeps cluster infrastructure (Ingress + metrics) off the 1 GB master (`pi-10.lan
 2. **Play 2 (`hosts: k3s_master`, `gather_facts: false`)**:
    - Waits up to 180s (`retries: 18`, `delay: 10`) until `pi-09` is registered in K3s.
    - Idempotently ensures `pi-09` has label `node-role.kubernetes.io/infra=true` and taint `node-role.kubernetes.io/infra=true:NoSchedule` (`--overwrite`).
-   - Copies `k3s/infra/` to `/tmp/k3s-infra` on `pi-10.lan`, downloads upstream `metrics-server` `v0.8.1` `components.yaml` into `/tmp/k3s-infra/metrics-server/components.yaml`, applies `traefik.yaml` (`kubectl apply -f`), applies Kustomized `metrics-server` (`kubectl apply -k`), waits up to `420s` per Deployment for cold Pi 3B uSD image pulls and rollouts to finish, and always cleans up `/tmp/k3s-infra` (via `block`/`always`).
+   - Resolves exact Traefik (`v3.x.y`, never jumping to `v4.x`) and `metrics-server` (`vX.Y.Z`) versions dynamically:
+     - On a **fresh cluster** (or if the live Deployment uses a floating tag), resolves the latest compatible upstream release via Docker Hub V2 / GitHub redirect (with Atom XML fallback, zero `api.github.com`).
+     - On **re-runs** where the Deployment is already pinned to an exact `v3.x.y` / `vX.Y.Z` tag, preserves the live version (100% idempotent, offline-safe, zero accidental `Recreate` ingress blips—use `./pi-cluster/update-k3s.sh` for intentional upgrades).
+     - Supports explicit overrides via `-e traefik_version=v3.X.Y` and `-e metrics_server_version=vX.Y.Z`.
+   - Copies `k3s/infra/` to `/tmp/k3s-infra` on `pi-10.lan`, pins the resolved Traefik `v3.x.y` tag into the **staged** `/tmp/k3s-infra/traefik.yaml` (never modifying tracked repo files), downloads upstream `metrics-server` `components.yaml` for the resolved version into `/tmp/k3s-infra/metrics-server/components.yaml`, applies `traefik.yaml` (`kubectl apply -f`), applies Kustomized `metrics-server` (`kubectl apply -k`), waits up to `420s` per Deployment for cold Pi 3B uSD image pulls and rollouts to finish, and always cleans up `/tmp/k3s-infra` (via `block`/`always`).
 
 ---
 
@@ -659,7 +663,7 @@ This configures `zram` and installs the headless K3s server on `pi-10.lan`, join
 ```bash
 ansible-playbook k3s/setup-infra.yml
 ```
-This ensures `pi-09` is labeled and tainted as your dedicated infra/edge node, deploys Traefik v3.8 bound to ports `80`/`443` on `pi-09.lan`, deploys Kustomized `metrics-server` v0.8.1 atomically pinned to `pi-09`, and waits for both pods to become Ready.
+This ensures `pi-09` is labeled and tainted as your dedicated infra/edge node, resolves and deploys the latest compatible Traefik v3 (`v3.x.y`) bound to ports `80`/`443` on `pi-09.lan`, resolves and deploys Kustomized `metrics-server` atomically pinned to `pi-09`, and waits for both pods to become Ready. *(You can optionally pin specific versions with `-e traefik_version=v3.X.Y -e metrics_server_version=vX.Y.Z`.)*
 
 ### 5. Verify with `kubectl` and `status.sh`
 ```bash
@@ -674,6 +678,53 @@ kubectl top nodes
 `./pi-cluster/status.sh` should report all 10 Pis reachable (`pi-10.lan` as `server:active` with `zram`, `pi-01.lan`–`pi-09.lan` as `agent:active`), all 9 worker nodes (`pi-01`–`pi-09`) should show `Ready` in `kubectl get nodes` (with `pi-09` labeled `infra`; `pi-10` is a pure control-plane server with `disable-agent: true`, so it serves the API without registering as a schedulable node), `traefik` and `metrics-server` should both be `Running` on `pi-09`, and `kubectl top nodes` should report live CPU/RAM usage after ~30–60 seconds.
 
 *(If you prefer not to overwrite `~/.kube/config`, run `export KUBECONFIG="$(pwd)/k3s/k3s.yaml"` instead—`install-k3s.yml` already sets `0600` permissions on `k3s/k3s.yaml`.)*
+
+### 5b. Validate Traefik & `metrics-server` directly
+
+To verify both infra services end-to-end (after initial setup or after running `./pi-cluster/update-k3s.sh`):
+
+**Traefik (ingress controller on `pi-09.lan`, ports `80`/`443` via `hostNetwork`):**
+```bash
+# 1. Confirm pod placement on pi-09, live pinned image tag, and default IngressClass
+kubectl -n traefik get deploy,pods -o wide
+kubectl -n traefik get deploy traefik -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl get ingressclass
+
+# 2. Talk to Traefik's internal /ping health endpoint on pi-09.lan (loopback-only 127.0.0.1:8080)
+ssh ubuntu@pi-09.lan 'curl -fsS -i http://127.0.0.1:8080/ping'
+# Expected: HTTP/1.1 200 OK + body "OK"
+
+# 3. Talk to Traefik directly over the LAN on ports 80 and 443 from your workstation
+curl -sS -i http://pi-09.lan/
+# Expected (when no Ingress matches): HTTP/1.1 404 Not Found + "404 page not found"
+
+curl -skS -i https://pi-09.lan/
+# Expected (when no TLS Ingress matches): HTTP/2 404 (or HTTP/1.1 404) + "404 page not found"
+
+# Optional: confirm Traefik's default TLS certificate is served on :443
+curl -skv https://pi-09.lan/ 2>&1 | grep -E 'subject:|< HTTP/'
+# Expected: subject: CN=TRAEFIK DEFAULT CERT + < HTTP/... 404
+
+# 4. Check Traefik startup logs (confirm clean startup, no RBAC/EndpointSlice errors)
+kubectl -n traefik logs deploy/traefik --tail=30
+```
+
+**`metrics-server` (aggregated Metrics API on `pi-09.lan`, `kube-system`):**
+```bash
+# 1. Confirm pod placement on pi-09 and live pinned image tag
+kubectl -n kube-system get deploy,pods -l k8s-app=metrics-server -o wide
+kubectl -n kube-system get deploy metrics-server -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+
+# 2. Confirm aggregated APIService is Available (proves pi-10 -> pi-09 egress-selector-mode: pod tunnel)
+kubectl get apiservice v1beta1.metrics.k8s.io
+# Expected: AVAILABLE = True
+
+# 3. Query the raw Metrics API directly and run kubectl top
+kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes | python3 -m json.tool | head -n 30
+kubectl top nodes
+kubectl top pods -A
+```
+*(Note: Starting with `metrics-server` v0.9+, readiness waits until both node and pod metrics succeed at least once. With `--metric-resolution=30s`, allow ~30–60s after a fresh start or upgrade before `Ready` and `kubectl top` respond.)*
 
 ### 6. Uninstalling everything in Phase 2 (optional)
 If you ever want to tear down the entire K3s cluster and roll all nodes back to the end of Phase 1 (`pi-cluster/`):
@@ -758,14 +809,11 @@ To upgrade K3s (master + workers + bundled CoreDNS/`local-path-provisioner`), ex
 # Skip workstation kubectl (cluster-only, non-interactive)
 ./pi-cluster/update-k3s.sh --skip kubectl -y
 
-# Pin exact versions (still enforces Kubernetes skew rules & Traefik v3.x guard)
+# Pin exact versions (examples; still enforces Kubernetes skew rules & Traefik v3.x guard)
 ./pi-cluster/update-k3s.sh --k3s-version v1.37.4+k3s1 --traefik-version v3.8.1
-
-# Skip syncing updated tags back into k3s/infra/traefik.yaml & k3s/setup-infra.yml
-./pi-cluster/update-k3s.sh --no-repo-sync
 ```
 
-All flags: `--help`, `--check`/`--dry-run`, `-y`/`--yes`, `--only <csv>`, `--skip <csv>`, `--k3s-channel <chan>`, `--k3s-version <ver>`, `--traefik-version <tag>`, `--metrics-server-version <tag>`, `--kubectl-version <ver>`, `--stagger <sec>` (default `60`, minimum `60`), `--drain-infra`, `--no-repo-sync`, `--no-auto-rollback`, and `--rollback [latest|<dir>]`.
+All flags: `--help`, `--check`/`--dry-run`, `-y`/`--yes`, `--only <csv>`, `--skip <csv>`, `--k3s-channel <chan>`, `--k3s-version <ver>`, `--traefik-version <tag>`, `--metrics-server-version <tag>`, `--kubectl-version <ver>`, `--stagger <sec>` (default `60`, minimum `60`), `--drain-infra`, `--no-auto-rollback`, and `--rollback [latest|<dir>]`. *(Tracked repo files are version-agnostic and never modified by `update-k3s.sh`; `--no-repo-sync` is still accepted as a backwards-compatible no-op.)*
 
 ### How the Upgrade Sequence Protects 1 GB Pi 3Bs & Your Data
 1. **Pre-flight gates:** Verifies SSH reachability across all Pis, requires `>= 600 MiB` free and `< 85%` used on `/` per node, checks `zram0` on the master, resolves every worker's Kubernetes node name (`node-name:` or lowercase short hostname), verifies every worker is `Ready` and not cordoned, and checks `kubectl get pdb -A` for zero-disruption PDBs that would deadlock `kubectl drain`.
@@ -775,8 +823,8 @@ All flags: `--help`, `--check`/`--dry-run`, `-y`/`--yes`, `--only <csv>`, `--ski
 5. **Workers 1-by-1, staggered >= 60s (`--stagger`):**
    - **Compute workers (`pi-01`–`pi-08`):** Waits for `coredns` Ready -> drains (`--ignore-daemonsets --delete-emptydir-data --timeout=180s`, no `--force`) -> swaps binary -> waits for `Ready` at target `kubeletVersion` -> uncordons -> sleeps `${STAGGER}`s.
    - **Infra worker (`pi-09.lan`):** Upgraded last. By default skips `drain` (since single-replica `hostNetwork` Traefik and `metrics-server` are pinned exclusively to `pi-09` and cannot reschedule, `containerd-shim` keeps serving traffic across the agent restart with near-zero ingress downtime; pass `--drain-infra` if you explicitly want to drain it).
-6. **Ecosystem updates (`traefik`, `metrics-server`):** Pre-pulls new container images on `pi-09.lan` (`sudo k3s crictl pull`) before `kubectl apply --dry-run=server` + `apply` to shrink Traefik's `Recreate` ingress blip to ~3–5 seconds. Repo files (`k3s/infra/traefik.yaml`, `k3s/setup-infra.yml`) are synced **only after** live rollouts succeed (pass `--no-repo-sync` to skip; review synced changes with `git diff`).
-7. **Post-upgrade check:** Verifies all nodes `Ready`, retries `kubectl top nodes` (proving `egress-selector-mode: pod` + `metrics-server` end-to-end), and prints `./pi-cluster/status.sh`.
+6. **Ecosystem updates (`traefik`, `metrics-server`):** Pre-pulls new container images on `pi-09.lan` (`sudo k3s crictl pull`) before `kubectl apply --dry-run=server` + `apply` to shrink Traefik's `Recreate` ingress blip to ~3–5 seconds. Applies resolved tags purely on temporary staged copies so tracked git files (`k3s/infra/traefik.yaml`, `k3s/setup-infra.yml`) stay 100% clean.
+7. **Post-upgrade check:** Verifies all nodes `Ready`, retries `kubectl top nodes` (proving `egress-selector-mode: pod` + `metrics-server` end-to-end), and prints `./pi-cluster/status.sh`. For deeper direct checks against Traefik (`127.0.0.1:8080/ping`, ports `80`/`443`) and `metrics-server` (`APIService`, raw metrics endpoint), see [Step 5b above](#5b-validate-traefik--metrics-server-directly).
 
 ### Checkpoints & Rollback
 Every mutating run creates a `0700` checkpoint outside the repo at `~/.local/share/pi-cluster-k3s-backups/<YYYYMMDD-HHMMSS>/` (with a `latest` symlink) and per-node backups under `/var/backups/k3s-upgrade/<YYYYMMDD-HHMMSS>/` (auto-pruning older checkpoints to keep the last 2).

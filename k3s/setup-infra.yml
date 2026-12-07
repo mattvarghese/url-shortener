@@ -10,7 +10,8 @@
   become: true
   vars:
     infra_node_name: "{{ hostvars[groups['k3s_infra'][0]]['ansible_facts']['hostname'] | lower }}"
-    metrics_server_version: "v0.9.1"
+    traefik_version: ""
+    metrics_server_version: ""
     remote_infra_dir: /tmp/k3s-infra
   tasks:
     - name: Wait until infra node is registered in K3s
@@ -33,6 +34,140 @@
         node-role.kubernetes.io/infra=true:NoSchedule --overwrite
       changed_when: false
 
+    - name: Resolve compatible Traefik v3.x.y and metrics-server versions (preserves live pins on re-runs)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, os, re, subprocess, sys, urllib.error, urllib.request, xml.etree.ElementTree as ET
+
+            UA = "pi-cluster-setup-infra/1.0"
+            TIMEOUT = 20
+
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            def fetch(url, method="GET", follow=True):
+                req = urllib.request.Request(url, headers={"User-Agent": UA}, method=method)
+                opener = urllib.request.build_opener() if follow else urllib.request.build_opener(NoRedirect())
+                try:
+                    with opener.open(req, timeout=TIMEOUT) as resp:
+                        return resp.status, resp.headers, resp.read().decode("utf-8", "replace")
+                except urllib.error.HTTPError as e:
+                    if not follow and e.code in (301, 302, 303, 307, 308):
+                        return e.code, e.headers, ""
+                    raise
+
+            def live_tag(ns, deploy):
+                r = subprocess.run(
+                    ["k3s", "kubectl", "get", "deployment", deploy, "-n", ns,
+                     "-o", "jsonpath={.spec.template.spec.containers[0].image}"],
+                    capture_output=True, text=True
+                )
+                img = r.stdout.strip().split("@", 1)[0]
+                if r.returncode != 0 or ":" not in img:
+                    return ""
+                return img.rsplit(":", 1)[1]
+
+            def discover_traefik_v3():
+                pat = re.compile(r"^v(3)\.(\d+)\.(\d+)$")
+                try:
+                    _, _, body = fetch("https://hub.docker.com/v2/repositories/library/traefik/tags?ordering=last_updated&page_size=100&name=v3.")
+                    best = None
+                    for item in json.loads(body).get("results", []):
+                        m = pat.match(item.get("name", ""))
+                        if m:
+                            key = tuple(int(x) for x in m.groups())
+                            if best is None or key > best[0]:
+                                best = (key, m.group(0))
+                    if best:
+                        return best[1]
+                except Exception:
+                    pass
+                _, _, atom = fetch("https://github.com/traefik/traefik/releases.atom")
+                root = ET.fromstring(atom)
+                ns = {"a": "http://www.w3.org/2005/Atom"}
+                best = None
+                for entry in root.findall("a:entry", ns):
+                    cands = []
+                    t = entry.find("a:title", ns)
+                    if t is not None and t.text:
+                        cands.append(t.text.strip())
+                    lk = entry.find("a:link", ns)
+                    if lk is not None and lk.attrib.get("href"):
+                        cands.append(lk.attrib["href"].rstrip("/").split("/")[-1])
+                    for c in cands:
+                        m = pat.match(c)
+                        if m:
+                            key = tuple(int(x) for x in m.groups())
+                            if best is None or key > best[0]:
+                                best = (key, m.group(0))
+                if best:
+                    return best[1]
+                raise RuntimeError("Could not discover Traefik v3.x.y tag; pass -e traefik_version=v3.X.Y")
+
+            def discover_metrics_server():
+                pat = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+                try:
+                    _, hdrs, _ = fetch("https://github.com/kubernetes-sigs/metrics-server/releases/latest", method="HEAD", follow=False)
+                    loc = hdrs.get("Location", "")
+                    tag = loc.strip().rstrip("/").split("/")[-1]
+                    if pat.match(tag):
+                        return tag
+                except Exception:
+                    pass
+                _, _, atom = fetch("https://github.com/kubernetes-sigs/metrics-server/releases.atom")
+                root = ET.fromstring(atom)
+                ns = {"a": "http://www.w3.org/2005/Atom"}
+                best = None
+                for entry in root.findall("a:entry", ns):
+                    lk = entry.find("a:link", ns)
+                    if lk is None or not lk.attrib.get("href"):
+                        continue
+                    tag = lk.attrib["href"].rstrip("/").split("/")[-1]
+                    m = pat.match(tag)
+                    if m:
+                        key = tuple(int(x) for x in m.groups())
+                        if best is None or key > best[0]:
+                            best = (key, tag)
+                if best:
+                    return best[1]
+                raise RuntimeError("Could not discover metrics-server tag; pass -e metrics_server_version=vX.Y.Z")
+
+            pin_t = os.environ.get("PIN_TRAEFIK", "").strip()
+            pin_m = os.environ.get("PIN_MS", "").strip()
+
+            if pin_t and not re.match(r"^v3\.\d+\.\d+$", pin_t):
+                sys.exit("Invalid traefik_version '" + pin_t + "' (expected v3.X.Y)")
+            if pin_m and not re.match(r"^v\d+\.\d+\.\d+$", pin_m):
+                sys.exit("Invalid metrics_server_version '" + pin_m + "' (expected vX.Y.Z)")
+
+            if pin_t:
+                t_ver = pin_t
+            else:
+                lt = live_tag("traefik", "traefik")
+                t_ver = lt if re.match(r"^v3\.\d+\.\d+$", lt) else discover_traefik_v3()
+
+            if pin_m:
+                m_ver = pin_m
+            else:
+                lm = live_tag("kube-system", "metrics-server")
+                m_ver = lm if re.match(r"^v\d+\.\d+\.\d+$", lm) else discover_metrics_server()
+
+            print(json.dumps({"traefik": t_ver, "metrics_server": m_ver}))
+      environment:
+        PIN_TRAEFIK: "{{ traefik_version }}"
+        PIN_MS: "{{ metrics_server_version }}"
+      register: resolved_infra_raw
+      changed_when: false
+
+    - name: Set resolved Traefik and metrics-server version facts
+      ansible.builtin.set_fact:
+        resolved_traefik_version: "{{ (resolved_infra_raw.stdout | from_json).traefik }}"
+        resolved_metrics_server_version: "{{ (resolved_infra_raw.stdout | from_json).metrics_server }}"
+
     - name: Stage manifests, apply Traefik + Kustomized metrics-server, and clean up
       block:
         - name: Copy k3s/infra manifests to master
@@ -42,18 +177,33 @@
             mode: "0644"
             directory_mode: "0755"
 
-        - name: Download upstream metrics-server manifest ({{ metrics_server_version }})
+        - name: Pin resolved Traefik image tag ({{ resolved_traefik_version }}) in staged manifest
+          ansible.builtin.replace:
+            path: "{{ remote_infra_dir }}/traefik.yaml"
+            regexp: '(^\s*image:\s*docker\.io/library/traefik:)[^\s"]+'
+            replace: '\g<1>{{ resolved_traefik_version }}'
+          register: traefik_pin
+
+        - name: Verify staged Traefik manifest was pinned to {{ resolved_traefik_version }}
+          ansible.builtin.assert:
+            that:
+              - traefik_pin.changed
+            fail_msg: "Failed to pin docker.io/library/traefik:{{ resolved_traefik_version }} in staged {{ remote_infra_dir }}/traefik.yaml."
+            quiet: true
+
+        - name: Download upstream metrics-server manifest ({{ resolved_metrics_server_version }})
           ansible.builtin.get_url:
-            url: "https://github.com/kubernetes-sigs/metrics-server/releases/download/{{ metrics_server_version }}/components.yaml"
+            url: "https://github.com/kubernetes-sigs/metrics-server/releases/download/{{ resolved_metrics_server_version }}/components.yaml"
             dest: "{{ remote_infra_dir }}/metrics-server/components.yaml"
             mode: "0644"
+            timeout: 30
 
-        - name: Apply Traefik ingress controller manifest
+        - name: Apply Traefik ingress controller manifest ({{ resolved_traefik_version }})
           ansible.builtin.command: "k3s kubectl apply -f {{ remote_infra_dir }}/traefik.yaml"
           register: traefik_apply
           changed_when: "'created' in traefik_apply.stdout or 'configured' in traefik_apply.stdout"
 
-        - name: Apply Kustomized metrics-server manifest (pinned to infra node atomically)
+        - name: Apply Kustomized metrics-server manifest ({{ resolved_metrics_server_version }}, pinned to infra node atomically)
           ansible.builtin.command: "k3s kubectl apply -k {{ remote_infra_dir }}/metrics-server"
           register: ms_apply
           changed_when: "'created' in ms_apply.stdout or 'configured' in ms_apply.stdout"

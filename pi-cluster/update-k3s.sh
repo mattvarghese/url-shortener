@@ -1909,10 +1909,10 @@ chmod 0755 /usr/local/bin/.k3s.rollback
 mv -f /usr/local/bin/.k3s.rollback /usr/local/bin/k3s
 rm -f /usr/local/bin/.k3s.new
 systemctl daemon-reload
-systemctl start k3s
+systemctl start --no-block k3s
 EOF
 
-    if ! wait_for_master_readyz 240; then
+    if ! wait_for_master_readyz 300; then
         die "Master ${MASTER_NAME} failed to become ready after rollback! Inspect 'sudo journalctl -u k3s' on ${MASTER_NAME}."
     fi
     CKPT_MASTER_UPGRADED="0"
@@ -1958,7 +1958,7 @@ cp -p "${remote_dir}/k3s.prev" /usr/local/bin/.k3s.rollback
 chmod 0755 /usr/local/bin/.k3s.rollback
 mv -f /usr/local/bin/.k3s.rollback /usr/local/bin/k3s
 rm -f /usr/local/bin/.k3s.new
-systemctl start k3s-agent
+systemctl start --no-block k3s-agent
 EOF
 
     # Verify k3s-agent service is active after rollback
@@ -2095,12 +2095,20 @@ EOF
     CKPT_MASTER_UPGRADED="1"
     save_checkpoint_env
 
-    # Atomic rename(2) swap & start
+    # Atomic rename(2) swap & non-blocking start (avoids systemd 90s cold-unpack timeout on Pi 3B uSD;
+    # wait_for_master_readyz below is the authoritative readiness gate and triggers AUTO_ROLLBACK on real failure)
     log "Swapping /usr/local/bin/k3s atomically and starting k3s.service on ${MASTER_NAME}..."
-    master_ssh "sudo mv -f /usr/local/bin/.k3s.new /usr/local/bin/k3s && sudo systemctl start k3s"
+    if ! master_ssh "sudo mv -f /usr/local/bin/.k3s.new /usr/local/bin/k3s && sudo systemctl start --no-block k3s"; then
+        warn "Failed to swap/start k3s.service on ${MASTER_NAME}!"
+        if [ "$AUTO_ROLLBACK" -eq 1 ]; then
+            rollback_master_from_checkpoint
+            die "Phase 1 swap/start failed and was automatically rolled back cleanly (no workers were modified)."
+        fi
+        die "Phase 1 swap/start failed (--no-auto-rollback set). Run '$0 --rollback ${CKPT_DIR}' to revert."
+    fi
 
-    log "Waiting for ${MASTER_NAME} API server /readyz (up to 240s)..."
-    if ! wait_for_master_readyz 240; then
+    log "Waiting for ${MASTER_NAME} API server /readyz (up to 300s)..."
+    if ! wait_for_master_readyz 300; then
         warn "Master ${MASTER_NAME} failed to reach /readyz == ok after upgrade!"
         if [ "$AUTO_ROLLBACK" -eq 1 ]; then
             rollback_master_from_checkpoint
@@ -2224,7 +2232,7 @@ upgrade_workers() {
         append_upgraded_worker "$w_name"
         save_checkpoint_env
 
-        if ! ssh_run "$w_user" "$w_host" "sudo systemctl stop k3s-agent && sudo mv -f /usr/local/bin/.k3s.new /usr/local/bin/k3s && sudo systemctl start k3s-agent"; then
+        if ! ssh_run "$w_user" "$w_host" "sudo systemctl stop k3s-agent && sudo mv -f /usr/local/bin/.k3s.new /usr/local/bin/k3s && sudo systemctl start --no-block k3s-agent"; then
             warn "k3s-agent restart failed on ${w_name}!"
             if [ "$AUTO_ROLLBACK" -eq 1 ]; then
                 rollback_single_worker "$w_name" "$w_host" "$w_user"
@@ -2237,9 +2245,9 @@ upgrade_workers() {
             die "Failed on ${w_name} (--no-auto-rollback set). To revert full cluster: $0 --rollback ${CKPT_DIR}"
         fi
 
-        log "Waiting for ${k8s_node} to report Ready at ${TARGET_K3S_VER} (up to 180s)..."
-        if ! wait_for_worker_ready "$k8s_node" "$TARGET_K3S_VER" 180; then
-            warn "Worker ${k8s_node} did not reach Ready at ${TARGET_K3S_VER} within 180s!"
+        log "Waiting for ${k8s_node} to report Ready at ${TARGET_K3S_VER} (up to 240s)..."
+        if ! wait_for_worker_ready "$k8s_node" "$TARGET_K3S_VER" 240; then
+            warn "Worker ${k8s_node} did not reach Ready at ${TARGET_K3S_VER} within 240s!"
             if [ "$AUTO_ROLLBACK" -eq 1 ]; then
                 rollback_single_worker "$w_name" "$w_host" "$w_user"
                 [ "$drained" -eq 1 ] && master_ssh "sudo k3s kubectl uncordon '${k8s_node}'" || true

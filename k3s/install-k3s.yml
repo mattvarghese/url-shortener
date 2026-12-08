@@ -41,6 +41,7 @@
       ansible.posix.sysctl:
         name: "{{ item.name }}"
         value: "{{ item.value }}"
+        sysctl_file: /etc/sysctl.d/99-k3s-pi.conf
         state: present
         reload: true
       loop:
@@ -97,7 +98,7 @@
       args:
         executable: /bin/bash
         creates: /etc/systemd/system/k3s.service
-      environment: "{{ {'INSTALL_K3S_VERSION': k3s_version} if (k3s_version | length > 0) else {'INSTALL_K3S_CHANNEL': k3s_channel} }}"
+      environment: "{{ ({'INSTALL_K3S_VERSION': k3s_version} if (k3s_version | length > 0) else {'INSTALL_K3S_CHANNEL': k3s_channel}) | combine({'INSTALL_K3S_SKIP_START': 'true'}) }}"
       register: k3s_server_install
 
     - name: Restart K3s server if config changed on existing install
@@ -105,6 +106,7 @@
         name: k3s
         state: restarted
         enabled: true
+        daemon_reload: true
       when: master_cfg.changed and not k3s_server_install.changed
 
     - name: Ensure K3s server service is enabled and running
@@ -112,6 +114,11 @@
         name: k3s
         state: started
         enabled: true
+        daemon_reload: true
+      register: server_start
+      retries: 3
+      delay: 15
+      until: server_start is succeeded
 
     - name: Wait for node-token
       ansible.builtin.wait_for:
@@ -192,6 +199,7 @@
         creates: /etc/systemd/system/k3s-agent.service
       environment:
         INSTALL_K3S_VERSION: "{{ k3s_installed_version }}"
+        INSTALL_K3S_SKIP_START: "true"
         K3S_URL: "https://{{ k3s_master_addr }}:6443"
         K3S_TOKEN: "{{ k3s_token }}"
       no_log: true
@@ -202,6 +210,7 @@
         name: k3s-agent
         state: restarted
         enabled: true
+        daemon_reload: true
       when: agent_cfg.changed and not k3s_agent_install.changed
 
     - name: Ensure K3s agent service is enabled and running
@@ -209,6 +218,11 @@
         name: k3s-agent
         state: started
         enabled: true
+        daemon_reload: true
+      register: agent_start
+      retries: 3
+      delay: 15
+      until: agent_start is succeeded
 
 - name: Fetch kubeconfig to control machine
   hosts: k3s_master

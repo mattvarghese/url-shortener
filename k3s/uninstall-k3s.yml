@@ -160,12 +160,18 @@
         daemon_reload: true
       when: zram_stop.changed or zram_conf_rm.changed or zram_pkg_rm.changed
 
-    - name: Check if /etc/sysctl.conf exists on control plane
+    - name: Remove K3s sysctl drop-in on control plane
+      ansible.builtin.file:
+        path: /etc/sysctl.d/99-k3s-pi.conf
+        state: absent
+      register: master_sysctl_dropin_rm
+
+    - name: Check if legacy /etc/sysctl.conf exists on control plane
       ansible.builtin.stat:
         path: /etc/sysctl.conf
       register: master_sysctl_conf
 
-    - name: Remove zram sysctl entries from /etc/sysctl.conf on control plane
+    - name: Remove legacy zram sysctl entries from /etc/sysctl.conf on control plane
       ansible.posix.sysctl:
         name: "{{ item.name }}"
         state: absent
@@ -177,9 +183,11 @@
       register: master_sysctl_rm
 
     - name: Reset live zram sysctl values to Ubuntu defaults on control plane
-      ansible.builtin.command: "sysctl -w {{ item.item.name }}={{ item.item.default_val }}"
-      loop: "{{ master_sysctl_rm.results | default([]) }}"
-      when: item.changed | default(false)
+      ansible.builtin.command: "sysctl -w {{ item.name }}={{ item.default_val }}"
+      loop:
+        - { name: "vm.swappiness", default_val: "60" }
+        - { name: "vm.page-cluster", default_val: "3" }
+      when: master_sysctl_dropin_rm.changed or (master_sysctl_rm.changed | default(false))
       changed_when: true
 
 - name: Remove fetched kubeconfig on control machine
@@ -236,13 +244,20 @@
         state: restarted
       when: (undo_hardening | bool) and (journald_rm.changed | default(false))
 
-    - name: Check if /etc/sysctl.conf exists
+    - name: Remove K3s sysctl drop-in
+      ansible.builtin.file:
+        path: /etc/sysctl.d/99-k3s-pi.conf
+        state: absent
+      when: undo_hardening | bool
+      register: node_sysctl_dropin_rm
+
+    - name: Check if legacy /etc/sysctl.conf exists
       ansible.builtin.stat:
         path: /etc/sysctl.conf
       register: node_sysctl_conf
       when: undo_hardening | bool
 
-    - name: Remove vm.swappiness entry from /etc/sysctl.conf
+    - name: Remove legacy vm.swappiness entry from /etc/sysctl.conf
       ansible.posix.sysctl:
         name: vm.swappiness
         state: absent
@@ -252,7 +267,7 @@
 
     - name: Reset live vm.swappiness to Ubuntu default (60)
       ansible.builtin.command: sysctl -w vm.swappiness=60
-      when: (undo_hardening | bool) and (node_sysctl_rm.changed | default(false))
+      when: (undo_hardening | bool) and ((node_sysctl_dropin_rm.changed | default(false)) or (node_sysctl_rm.changed | default(false)))
       changed_when: true
 
     - name: Detect installed Docker and system containerd systemd units

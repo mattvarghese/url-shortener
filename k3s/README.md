@@ -192,11 +192,12 @@ Inventory groups come from `../hosts.ini`:
   ansible.posix.sysctl:
     name: vm.swappiness
     value: "1"
+    sysctl_file: /etc/sysctl.d/99-k3s-pi.conf
     state: present
     reload: true
   when: inventory_hostname not in groups.get('k3s_master', [])
 ```
-- Sets `vm.swappiness=1` persistently on worker nodes as defense in depth in case swap is ever enabled temporarily. Skips `[k3s_master]` so it never overwrites the control plane's `zram` sysctl tuning (`vm.swappiness=100`, `vm.page-cluster=0`) set by `install-k3s.yml`.
+- Sets `vm.swappiness=1` persistently in `/etc/sysctl.d/99-k3s-pi.conf` (required on Ubuntu 26.04, where `systemd-sysctl` ignores `/etc/sysctl.conf`) on worker nodes as defense in depth in case swap is ever enabled temporarily. Skips `[k3s_master]` so it never overwrites the control plane's `zram` sysctl tuning (`vm.swappiness=100`, `vm.page-cluster=0`) set by `install-k3s.yml`.
 
 ### Tasks 9–11 — Cap `systemd-journald` disk usage to reduce microSD write wear
 ```yaml
@@ -288,6 +289,7 @@ This playbook is structured as **three sequential plays**:
   ansible.posix.sysctl:
     name: "{{ item.name }}"
     value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/99-k3s-pi.conf
     state: present
     reload: true
   loop:
@@ -350,14 +352,14 @@ This playbook is structured as **three sequential plays**:
 
 #### Tasks 1.8–1.10 — Install K3s server, restart on config change, and ensure running
 ```yaml
-- name: Install K3s server
+- name: ">> curl -sfL https://get.k3s.io | sh - (install K3s server)"
   ansible.builtin.shell: |
     set -euo pipefail
     curl -sfL https://get.k3s.io | sh -
   args:
     executable: /bin/bash
     creates: /etc/systemd/system/k3s.service
-  environment: "{{ {'INSTALL_K3S_VERSION': k3s_version} if (k3s_version | length > 0) else {'INSTALL_K3S_CHANNEL': k3s_channel} }}"
+  environment: "{{ ({'INSTALL_K3S_VERSION': k3s_version} if (k3s_version | length > 0) else {'INSTALL_K3S_CHANNEL': k3s_channel}) | combine({'INSTALL_K3S_SKIP_START': 'true'}) }}"
   register: k3s_server_install
 
 - name: Restart K3s server if config changed on existing install
@@ -365,6 +367,7 @@ This playbook is structured as **three sequential plays**:
     name: k3s
     state: restarted
     enabled: true
+    daemon_reload: true
   when: master_cfg.changed and not k3s_server_install.changed
 
 - name: Ensure K3s server service is enabled and running
@@ -372,6 +375,11 @@ This playbook is structured as **three sequential plays**:
     name: k3s
     state: started
     enabled: true
+    daemon_reload: true
+  register: server_start
+  retries: 3
+  delay: 15
+  until: server_start is succeeded
 ```
 - `creates: /etc/systemd/system/k3s.service` makes the installer idempotent (and distinct from `k3s-agent.service`).
 - **What this installs on the master:** A pure headless Kubernetes control plane (`kube-apiserver`, `kube-controller-manager`, `kube-scheduler`, and embedded SQLite datastore) listening on TCP port `6443`, with no local `kubelet`/`containerd`. CoreDNS and `local-path-provisioner` automatically schedule onto the compute worker nodes once Play 2 joins them.
@@ -465,7 +473,7 @@ This playbook is structured as **three sequential plays**:
 
 #### Tasks 2.3–2.5 — Install K3s agent, restart on config change, and ensure running
 ```yaml
-- name: Install K3s agent (pinned to master version {{ k3s_installed_version }})
+- name: ">> curl -sfL https://get.k3s.io | sh - (install K3s agent pinned to {{ k3s_installed_version }})"
   ansible.builtin.shell: |
     set -euo pipefail
     curl -sfL https://get.k3s.io | sh -
@@ -474,6 +482,7 @@ This playbook is structured as **three sequential plays**:
     creates: /etc/systemd/system/k3s-agent.service
   environment:
     INSTALL_K3S_VERSION: "{{ k3s_installed_version }}"
+    INSTALL_K3S_SKIP_START: "true"
     K3S_URL: "https://{{ k3s_master_addr }}:6443"
     K3S_TOKEN: "{{ k3s_token }}"
   no_log: true
@@ -484,6 +493,7 @@ This playbook is structured as **three sequential plays**:
     name: k3s-agent
     state: restarted
     enabled: true
+    daemon_reload: true
   when: agent_cfg.changed and not k3s_agent_install.changed
 
 - name: Ensure K3s agent service is enabled and running
@@ -491,6 +501,11 @@ This playbook is structured as **three sequential plays**:
     name: k3s-agent
     state: started
     enabled: true
+    daemon_reload: true
+  register: agent_start
+  retries: 3
+  delay: 15
+  until: agent_start is succeeded
 ```
 - Passes `K3S_URL`, `K3S_TOKEN`, and `INSTALL_K3S_VERSION` via `environment:` (with `no_log: true`) so the cluster join token never appears in `/proc/<pid>/cmdline` (`ps aux`) or Ansible output.
 - Restarts `k3s-agent` automatically if `/etc/rancher/k3s/config.yaml` changes on an existing worker.
@@ -572,7 +587,7 @@ Cleanly and idempotently rolls back **Phase 2 (`k3s/`)** to the end of **Phase 1
    - Runs `/usr/local/bin/k3s-agent-uninstall.sh` if present and cleans up any leftover K3s, node-auth, and CNI directories (`/etc/rancher/k3s`, `/etc/rancher/node`, `/var/lib/rancher/k3s`, `/var/lib/kubelet`, `/etc/cni/net.d`, `/var/lib/cni`, `/run/flannel`).
 3. **Play 3 (`hosts: k3s_master`) — Uninstall K3s server, then remove `zram`:**
    - Runs `/usr/local/bin/k3s-uninstall.sh` if present **before** stopping `zram0` (so freeing K3s's RAM prevents an OOM spike on the 1 GB master when swap is turned off), then cleans up `/etc/rancher/k3s`, `/etc/rancher/node`, `/var/lib/rancher/k3s`, `/var/lib/kubelet`, and `/tmp/k3s-infra`.
-   - Stops `dev-zram0.swap` / `systemd-zram-setup@zram0.service`, runs `swapoff /dev/zram0` + `zramctl --reset /dev/zram0` + `modprobe -r zram` if active, removes `/etc/systemd/zram-generator.conf`, purges `systemd-zram-generator` (`lock_timeout: 120`), reloads systemd, removes `vm.swappiness` & `vm.page-cluster` from `/etc/sysctl.conf` (if present), and resets their live kernel values to Ubuntu defaults (`60` and `3`).
+   - Stops `dev-zram0.swap` / `systemd-zram-setup@zram0.service`, runs `swapoff /dev/zram0` + `zramctl --reset /dev/zram0` + `modprobe -r zram` if active, removes `/etc/systemd/zram-generator.conf`, purges `systemd-zram-generator` (`lock_timeout: 120`), reloads systemd, removes `/etc/sysctl.d/99-k3s-pi.conf` (plus any legacy `vm.swappiness` & `vm.page-cluster` entries in `/etc/sysctl.conf`), and resets their live kernel values to Ubuntu defaults (`60` and `3`).
 4. **Play 4 (`hosts: localhost`) — Remove repo-local fetched kubeconfig:**
    - Deletes `k3s/k3s.yaml` ONLY.
    - **Important:** This playbook intentionally **never** modifies or deletes `~/.kube/config` (in case you manage other Kubernetes clusters there). If you previously ran `mv k3s/k3s.yaml ~/.kube/config`, remove it manually on your workstation after uninstalling:
@@ -580,7 +595,7 @@ Cleanly and idempotently rolls back **Phase 2 (`k3s/`)** to the end of **Phase 1
      rm -f ~/.kube/config
      ```
 5. **Play 5 (`hosts: pis`, controlled by `undo_hardening: true`) — Roll back pre-K3s hardening & staggered reboot:**
-   - When `undo_hardening=true` (default): removes the `# BEGIN/END ANSIBLE MANAGED K3S GPU MEM` block from `/boot/firmware/config.txt`, deletes `/etc/systemd/journald.conf.d/k3s-pi.conf` (restarting `systemd-journald` if changed), removes `vm.swappiness` from `/etc/sysctl.conf` (if present) and resets live `vm.swappiness=60`, and re-enables/starts `containerd.service`, `docker.socket`, and `docker.service` (only for units that are installed).
+   - When `undo_hardening=true` (default): removes the `# BEGIN/END ANSIBLE MANAGED K3S GPU MEM` block from `/boot/firmware/config.txt`, deletes `/etc/systemd/journald.conf.d/k3s-pi.conf` (restarting `systemd-journald` if changed), removes `/etc/sysctl.d/99-k3s-pi.conf` (plus any legacy `vm.swappiness` entry in `/etc/sysctl.conf`) and resets live `vm.swappiness=60`, and re-enables/starts `containerd.service`, `docker.socket`, and `docker.service` (only for units that are installed).
    - Runs a staggered 1-minute reboot (`pre_reboot_delay: index * 60`, `reboot_timeout: index * 60 + 600`) **only** on nodes where `gpu_mem=16` was removed or K3s was uninstalled (note: nodes where K3s was uninstalled still reboot even with `-e undo_hardening=false` to clear residual kernel networking state, while repeat idempotent runs trigger zero reboots).
 
 ### What is intentionally preserved

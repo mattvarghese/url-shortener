@@ -140,6 +140,7 @@
       ansible.posix.sysctl:
         name: vm.swappiness
         value: "1"
+        sysctl_file: /etc/sysctl.d/99-k3s-pi.conf
         state: present
         reload: true
       when: inventory_hostname not in groups.get('k3s_master', [])

@@ -99,11 +99,13 @@ curl -LO "https://dl.k8s.io/release/${OLD_KUBECTL_VER}/bin/linux/amd64/kubectl.s
 echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
 sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
 rm -f kubectl kubectl.sha256
+kubectl version --client
 ```
 
 ### 2d. Verify the older-version baseline
 ```bash
 ./pi-cluster/status.sh
+kubectl version
 ```
 Confirm in the `status.sh` output (which now covers node health, hardening state, installed versions, `kubectl get nodes/pods`, Traefik `ingressclass` + `/ping` + `:80`/`:443`, and `metrics-server` `APIService` + `kubectl top`):
 - **10/10 reachable** (`pi-10.lan` `server:active` with `zram`, `pi-01`–`pi-09` `agent:active`) and hardened (`DOCKER=inactive`, `GPU_MEM16=yes`, `JOURNALD_CAP=yes`).
@@ -135,7 +137,8 @@ Walk through the interactive prompts:
 ### 3c. Validate everything after the upgrade
 *(Note: `update-k3s.sh` already ran `./pi-cluster/status.sh` at the end of Phase 5, covering node health, hardening, versions, `kubectl get nodes/pods`, Traefik `/ping` + `:80`/`:443`, and `metrics-server` `APIService` + `kubectl top`. Run these follow-up checks for logs, raw Metrics API, git cleanliness, and idempotency:)*
 ```bash
-# 1. Optional deep checks (Traefik startup logs & raw Metrics API JSON)
+# 1. Confirm client & server versions plus optional deep checks (Traefik logs & raw Metrics API JSON)
+kubectl version
 kubectl -n traefik logs deploy/traefik --tail=20
 kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes | python3 -m json.tool | head -n 30
 
@@ -186,6 +189,7 @@ Confirm:
 3. Final end-to-end verification (`status.sh` runs node health, hardening state, installed versions, `kubectl get nodes/pods`, Traefik `ingressclass`/`/ping`/`:80`/`:443`, and `metrics-server` `APIService`/`kubectl top` automatically):
    ```bash
    ./pi-cluster/status.sh
+   kubectl version
    ./pi-cluster/update-k3s.sh --check
    git status --short
    ```

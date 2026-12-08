@@ -55,10 +55,11 @@ Run this snippet to query upstream releases (zero GitHub REST API rate limits) a
 
 ```bash
 # Discover current K3s stable minor and pick the previous minor channel (1 minor older)
-LATEST_K3S="$(curl -fsSL -H 'Accept: application/json' https://update.k3s.io/v1-release/channels/stable | python3 -c 'import sys,json; print(json.load(sys.stdin)["latest"])')"
+K3S_CHANNELS_JSON="$(curl -fsSL -H 'Accept: application/json' https://update.k3s.io/v1-release/channels)"
+LATEST_K3S="$(python3 -c 'import sys,json; data=json.load(sys.stdin)["data"]; print(next(x["latest"] for x in data if x.get("name")=="stable"))' <<<"$K3S_CHANNELS_JSON")"
 STABLE_MINOR="$(echo "$LATEST_K3S" | sed -E 's/^v1\.([0-9]+)\..*/\1/')"
 OLD_MINOR="$((STABLE_MINOR - 1))"
-OLD_K3S_VER="$(curl -fsSL -H 'Accept: application/json' "https://update.k3s.io/v1-release/channels/v1.${OLD_MINOR}" | python3 -c 'import sys,json; print(json.load(sys.stdin)["latest"])')"
+OLD_K3S_VER="$(python3 -c 'import sys,json; ch=sys.argv[1]; data=json.load(sys.stdin)["data"]; print(next(x["latest"] for x in data if x.get("name")==ch))' "v1.${OLD_MINOR}" <<<"$K3S_CHANNELS_JSON")"
 
 # Pick a matching older workstation kubectl for OLD_MINOR
 OLD_KUBECTL_VER="$(curl -fsSL "https://dl.k8s.io/release/stable-1.${OLD_MINOR}.txt")"
